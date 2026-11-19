@@ -1729,6 +1729,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "wtfs-core",
 ]
 
 [[package]]

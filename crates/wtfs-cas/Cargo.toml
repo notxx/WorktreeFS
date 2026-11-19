@@ -15,6 +15,8 @@ blake3.workspace = true
 # 写路径 dedupe：暂存内容按 git blob sha1（`blob <len>\0` + 内容）回查
 # manifest oid——一致即回收 upper 回落 manifest（与 B1 的 ToLower 同语义）。
 sha1.workspace = true
+# 共享 hidden_command：Windows 下统一 CREATE_NO_WINDOW，避免 git 子进程闪窗。
+wtfs-core = { path = "../wtfs-core" }
 
 [dev-dependencies]
 tempfile.workspace = true

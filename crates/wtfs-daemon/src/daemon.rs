@@ -369,7 +369,7 @@ impl Drop for Daemon {
 
 /// 探测主仓库 common git dir；git 不可用时回退 `<repo>/.git`。
 pub fn probe_common_git_dir(cfg: &DaemonConfig) -> std::path::PathBuf {
-    let output = std::process::Command::new("git")
+    let output = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(&cfg.repo_root)
         .args(["rev-parse", "--git-common-dir"])
@@ -395,6 +395,10 @@ pub fn probe_common_git_dir(cfg: &DaemonConfig) -> std::path::PathBuf {
 /// wtfsd 进程主路径：start + serve；返回即已完全停机卸载。
 pub fn run_foreground(cfg: DaemonConfig) -> anyhow::Result<()> {
     logging::init(&cfg);
+    if let Err(e) = wtfs_core::preflight_git(&cfg.repo_root) {
+        tracing::error!(error = %e, "git preflight failed");
+        return Err(anyhow::anyhow!("{e}"));
+    }
     let daemon = Daemon::start(cfg)?;
     let report = daemon.status();
     tracing::info!(

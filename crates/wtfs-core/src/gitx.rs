@@ -4,7 +4,6 @@
 //! 本模块只封装子进程调用与少量 rev-parse/ls-files 解析。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::{Error, Result};
 
@@ -27,7 +26,7 @@ impl GitOutput {
 
 /// `git -C <repo> <args>`；git 不在 PATH 时报 [`Error::Template`]。
 pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
-    let output = Command::new("git")
+    let output = crate::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(args)

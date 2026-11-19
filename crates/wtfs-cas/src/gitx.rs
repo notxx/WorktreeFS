@@ -5,7 +5,7 @@
 //! cat-file 常驻进程的拉起参数校验。stdout 保留原始字节（`-z` 输出含 NUL）。
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::{Error, Result};
 
@@ -28,7 +28,7 @@ impl GitOutput {
 
 /// `git -C <repo> <args>`；git 不在 PATH 时报 [`Error::Git`]。
 pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
-    let output = Command::new("git")
+    let output = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -44,7 +44,7 @@ pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
 /// `git -C <repo> <args>`，把 `input` 灌入 stdin（批量 `update-index --stdin`）。
 pub(crate) fn run_git_with_stdin(repo: &Path, args: &[&str], input: &[u8]) -> Result<GitOutput> {
     use std::io::Write;
-    let mut child = Command::new("git")
+    let mut child = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(args)

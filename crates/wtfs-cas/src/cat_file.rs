@@ -18,7 +18,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
@@ -162,7 +162,7 @@ impl CatFile {
 use parking_lot::MutexGuard;
 
 fn spawn_pipe(repo: &std::path::Path) -> Result<Pipe> {
-    let mut child = Command::new("git")
+    let mut child = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(repo)
         .args(["cat-file", "--batch"])

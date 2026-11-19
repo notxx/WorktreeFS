@@ -310,13 +310,13 @@ pub fn register_cas_worktree(
     }
     validate_relative_path(name)?;
     if let Some(backend) = registry.get_backend(name) {
-        // 幂等重入（崩溃恢复/重挂）：返回既有 CAS 视图。
-        return match backend.as_cas() {
-            Some(c) => Ok(c.clone()),
-            None => Err(wtfs_core::Error::Overlay(format!(
-                "worktree {name:?} already registered as a B1 overlay"
-            ))),
-        };
+        // 幂等重入（崩溃恢复/重挂）：既有 CAS 视图直接复用。
+        if let Some(cas) = backend.as_cas() {
+            return Ok(cas.clone());
+        }
+        // watcher 可能抢先把 admin 目录 auto_register 成 B1 overlay。这里
+        // 不能提前报错，继续构造 CAS 后端并由 register_cas 覆盖路由，否则
+        // 显式 CAS 注册会永远输给 watcher 的竞态。
     }
     let mut config = CasViewConfig::new(
         long_path(real_worktree),
@@ -427,5 +427,26 @@ mod tests {
         assert!(overlay.lower().is_none());
         let (state, _) = overlay.write("f.txt", b"content").unwrap();
         assert_eq!(state, DedupeState::New);
+    }
+
+    #[test]
+    fn register_cas_overrides_auto_registered_b1() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        // watcher 抢注 B1（真实故障现场）。
+        reg.auto_register("wt-1").unwrap();
+        assert!(reg.get("wt-1").is_some());
+
+        let real = dir.path().join("real-wt");
+        std::fs::create_dir_all(&real).unwrap();
+        let manifest = Arc::new(Manifest::parse(b"", "deadbeef").unwrap());
+        let shared = Arc::new(CasShared {
+            cat: Arc::new(wtfs_cas::CatFile::new(dir.path().join("repo"))),
+            cache: Arc::new(wtfs_cas::HydrationCache::open(dir.path().join("store"))),
+        });
+        register_cas_worktree(&reg, "wt-1", &real, manifest, shared)
+            .expect("CAS must override a watcher auto-registered B1 overlay");
+        assert!(reg.get("wt-1").is_none(), "B1 route must be replaced");
+        assert!(reg.get_backend("wt-1").unwrap().as_cas().is_some());
     }
 }

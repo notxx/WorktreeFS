@@ -206,6 +206,11 @@ fn cmd_worktree_add(
     create_branch: bool,
     as_json: bool,
 ) -> anyhow::Result<()> {
+    // 名字直接拼进 store 路径，也用于回滚删除：必须是单一路径分量。
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        bail!("invalid worktree name: {name:?}");
+    }
+    ensure_git(&cfg.repo_root)?;
     if !pipe::call(
         &cfg.pipe_name,
         &PipeRequest::Status,
@@ -266,7 +271,39 @@ fn cmd_worktree_add(
     }
     let head = git_output(&real, &["rev-parse", "HEAD"])?.trim().to_string();
 
-    let register = pipe::call(
+    // 注册之后的任何失败都要回滚：摘路由、删真实 worktree；仅当分支是
+    // 本次用 -b 新建时才删，避免误删调用方原有的分支。
+    let rollback = || {
+        let _ = pipe::call(
+            &cfg.pipe_name,
+            &PipeRequest::RemoveCas { name: name.to_string() },
+            Duration::from_secs(5),
+        );
+        let mut removed = false;
+        for _ in 0..5 {
+            if git_run(
+                &cfg.repo_root,
+                &["worktree", "remove", "--force", &real.to_string_lossy()],
+            )
+            .is_ok()
+            {
+                removed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if !removed {
+            let _ = std::fs::remove_dir_all(&real);
+            let _ = git_run(&cfg.repo_root, &["worktree", "prune"]);
+        }
+        if create_branch {
+            if let Some(branch) = branch {
+                let _ = git_run(&cfg.repo_root, &["branch", "-D", branch]);
+            }
+        }
+    };
+
+    let register = match pipe::call(
         &cfg.pipe_name,
         &PipeRequest::RegisterCas {
             name: name.to_string(),
@@ -275,30 +312,46 @@ fn cmd_worktree_add(
             absorbing: true,
         },
         Duration::from_secs(30),
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            rollback();
+            return Err(e);
+        }
+    };
     if register.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        rollback();
         bail!("register cas failed: {register}");
     }
 
     if let Err(e) = git_run(&virtual_path, &["reset", "--hard"]) {
-        let _ = pipe::call(
-            &cfg.pipe_name,
-            &PipeRequest::RemoveCas { name: name.to_string() },
-            Duration::from_secs(5),
-        );
-        let _ = git_run(&cfg.repo_root, &["worktree", "remove", "--force", &real.to_string_lossy()]);
+        rollback();
         return Err(e);
     }
-    let finish = pipe::call(
+    let finish = match pipe::call(
         &cfg.pipe_name,
         &PipeRequest::FinishCas { name: name.to_string() },
         Duration::from_secs(5),
-    )?;
+    ) {
+        Ok(value) => value,
+        Err(e) => {
+            rollback();
+            return Err(e);
+        }
+    };
     if finish.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        rollback();
         bail!("finish cas failed: {finish}");
     }
-    let status = git_output(&virtual_path, &["status", "--porcelain"])?;
+    let status = match git_output(&virtual_path, &["status", "--porcelain"]) {
+        Ok(value) => value,
+        Err(e) => {
+            rollback();
+            return Err(e);
+        }
+    };
     if !status.trim().is_empty() {
+        rollback();
         bail!("worktree status not clean: {status}");
     }
 
@@ -325,6 +378,7 @@ fn cmd_worktree_remove(
     name: &str,
     as_json: bool,
 ) -> anyhow::Result<()> {
+    ensure_git(&cfg.repo_root)?;
     let real = cfg.store_root.join("cas-wt").join(name);
     let _ = pipe::call(
         &cfg.pipe_name,
@@ -347,8 +401,13 @@ fn cmd_worktree_remove(
     Ok(())
 }
 
+/// 启动即失败：git 缺失或仓库无效时，不再等到第一次 spawn git 才报错。
+fn ensure_git(repo: &Path) -> anyhow::Result<()> {
+    wtfs_core::preflight_git(repo).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 fn git_run(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let out = Command::new("git")
+    let out = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -390,6 +449,11 @@ fn cmd_detect(
         reason = Some("not-windows");
     } else if !cwd.is_dir() {
         reason = Some("repo-path-not-found");
+    } else if let Err(e) = wtfs_core::preflight_git(&cwd) {
+        reason = Some(match e {
+            wtfs_core::GitPreflightError::GitNotFound(_) => "git-not-found",
+            wtfs_core::GitPreflightError::NotARepository { .. } => "not-a-git-repo",
+        });
     } else {
         let top = git_output(&cwd, &["rev-parse", "--show-toplevel"]).ok();
         let common = git_output(
@@ -470,7 +534,7 @@ fn cmd_detect(
 
 /// 在 `dir` 下跑只读 git 命令，成功返回 stdout。
 fn git_output(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = Command::new("git")
+    let out = wtfs_core::hidden_command("git")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -613,6 +677,7 @@ fn cmd_mount(cfg: &DaemonConfig, base: Option<&str>, wait_secs: u64, json: bool)
         return Ok(());
     }
 
+    ensure_git(&cfg.repo_root)?;
     // 模板预建（缺模板不阻塞 mount：FS 会走全量 copy 兜底，但显式建一次
     // 能让首个 worktree 直接 dedupe）。
     if let Some(base_ref) = base {
@@ -715,6 +780,7 @@ fn cmd_template(
 ) -> anyhow::Result<()> {
     let cfg = DaemonConfig::for_repo(repo);
     let store_root = store_root.map(Path::to_path_buf).unwrap_or(cfg.store_root);
+    ensure_git(repo)?;
     let store = SqliteTemplateStore::open(&store_root)
         .with_context(|| format!("open template store {}", store_root.display()))?;
     let template = store.create_or_update(&TemplateSpec::new(repo, base))?;
@@ -760,6 +826,7 @@ fn cmd_gc(
 
     // 离线：直连存储。挂载中的 junction 绝不能按真实目录删。
     let repo = require_repo(repo)?;
+    ensure_git(&repo)?;
     let cfg = DaemonConfig::for_repo(repo);
     let store_root = store_root.map(Path::to_path_buf).unwrap_or(cfg.store_root);
     if is_reparse_point(&cfg.mount_point) {

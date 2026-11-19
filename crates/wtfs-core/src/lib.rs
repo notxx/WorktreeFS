@@ -40,6 +40,7 @@ mod gitx;
 pub mod overlay;
 pub mod overlay_markers;
 pub mod overlay_store;
+pub mod process;
 pub mod profiling;
 pub mod template_store;
 pub mod tower_state;
@@ -51,6 +52,7 @@ pub use overlay::{
 };
 pub use overlay_markers::{MarkerState, MarkerStore, marker_root_for_upper};
 pub use overlay_store::{SqliteOverlayStore, WorktreeRegistration};
+pub use process::{GitPreflightError, hidden_command, preflight_git};
 pub use template_store::SqliteTemplateStore;
 pub use tower_state::{
     TowerMissionEntry, TowerStateFile, read_state_file, template_spec_for_worktree,

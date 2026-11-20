@@ -171,6 +171,11 @@ impl HydrationCache {
         total
     }
 
+    /// 缓存树当前（字节数, 文件数）；GC 计划用。
+    pub fn cached_usage(&self) -> (u64, usize) {
+        scan(&self.root)
+    }
+
     /// 逐出至 `max_bytes` 预算内：按 mtime 最旧优先删除正式缓存文件；
     /// 顺带清扫全部分片内的 `.tmp-*` 残留（含大小预算之外的清理）。
     /// MVP 同步执行、无后台任务。

@@ -25,7 +25,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use wtfs_core::{OverlayStore, WorktreeState};
-use wtfs_vfs::VfsRegistry;
+use wtfs_vfs::{ViewBackend, VfsRegistry};
 
 use crate::worktree_config;
 
@@ -218,6 +218,14 @@ impl IndexWatcher {
 
     /// 配置写入 + ready 切换；连续失败达上限则 `mark_failed`。
     fn prepare_and_settle(&self, name: &str, gitdir: &Path) {
+        // 显式 CAS 注册已接管：CAS 没有 initializing 状态机，watcher 直接 settled。
+        if matches!(self.registry.get_backend(name), Some(ViewBackend::Cas(_))) {
+            let mut state = self.state.lock();
+            state.settled.insert(name.to_string());
+            state.attempts.remove(name);
+            state.last_seen.remove(name);
+            return;
+        }
         match self.prepare(name, gitdir) {
             Ok(()) => {
                 let mut state = self.state.lock();
@@ -259,9 +267,16 @@ impl IndexWatcher {
     fn prepare(&self, name: &str, gitdir: &Path) -> anyhow::Result<()> {
         if self.registry.get(name).is_none() {
             // mkdir 钩子未生效（daemon 晚于 git 启动等）：补注册。
-            self.registry
-                .auto_register(name)
-                .map_err(|e| anyhow::anyhow!("auto_register {name}: {e}"))?;
+            if let Err(e) = self.registry.auto_register(name) {
+                // auto_register 与显式 CAS 注册的竞态：CAS 已接管即可。
+                if matches!(self.registry.get_backend(name), Some(ViewBackend::Cas(_))) {
+                    return Ok(());
+                }
+                return Err(anyhow::anyhow!("auto_register {name}: {e}"));
+            }
+        }
+        if matches!(self.registry.get_backend(name), Some(ViewBackend::Cas(_))) {
+            return Ok(());
         }
         worktree_config::write_worktree_config(gitdir)
             .map_err(|e| anyhow::anyhow!("write config.worktree: {e}"))?;
@@ -428,6 +443,32 @@ mod tests {
                 .join("config.worktree")
                 .exists()
         );
+    }
+
+    #[test]
+    fn cas_route_is_not_overwritten_by_watcher() {
+        let f = fixture();
+        let real = f.dir.path().join("real-wt");
+        std::fs::create_dir_all(&real).unwrap();
+        let manifest = Arc::new(wtfs_cas::Manifest::parse(b"", "deadbeef").unwrap());
+        let shared = Arc::new(wtfs_vfs::CasShared {
+            cat: Arc::new(wtfs_cas::CatFile::new(f.dir.path().join("repo"))),
+            cache: Arc::new(wtfs_cas::HydrationCache::open(f.dir.path().join("store"))),
+        });
+        wtfs_vfs::register_cas_worktree(&f.registry, "wt-3", &real, manifest, shared).unwrap();
+
+        let index = write_index(&f, "wt-3", "GIT index bytes");
+        let older = std::time::SystemTime::now() - Duration::from_secs(2);
+        set_mtime(&index, older);
+
+        f.watcher.scan_once().unwrap();
+        f.watcher.scan_once().unwrap();
+
+        assert!(
+            f.registry.get_backend("wt-3").unwrap().as_cas().is_some(),
+            "watcher must not replace an explicit CAS route"
+        );
+        assert!(f.registry.get("wt-3").is_none());
     }
 
     fn set_mtime(path: &Path, t: std::time::SystemTime) {

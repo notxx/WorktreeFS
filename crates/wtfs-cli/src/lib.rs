@@ -89,6 +89,11 @@ enum Cmd {
         #[arg(long)]
         name: String,
     },
+    /// 查询 worktree 是否已注册（daemon 在线查路由，离线查 store）。
+    WorktreeStatus {
+        #[arg(long)]
+        name: String,
+    },
     /// 停止 daemon 并卸载。
     Unmount,
     /// daemon 与 worktree 状态。
@@ -167,6 +172,15 @@ fn run_parsed(cli: Cli) -> anyhow::Result<()> {
             }
             cfg.pipe_name = pipe_name.clone();
             cmd_worktree_remove(&cfg, &name, cli.json)
+        }
+        Cmd::WorktreeStatus { name } => {
+            let repo = require_repo(cli.repo.as_ref())?;
+            let mut cfg = DaemonConfig::for_repo(&repo);
+            if let Some(store_root) = &cli.store_root {
+                cfg.store_root = store_root.clone();
+            }
+            cfg.pipe_name = pipe_name.clone();
+            cmd_worktree_status(&cfg, &name, cli.json)
         }
         Cmd::Unmount => cmd_unmount(&pipe_name, cli.json),
         Cmd::Status => cmd_status(&pipe_name, cli.json),
@@ -397,6 +411,50 @@ fn cmd_worktree_remove(
         }))?);
     } else {
         println!("worktree {name} removed");
+    }
+    Ok(())
+}
+
+/// `wtfs worktree-status`：查询 worktree 是否已注册。
+///
+/// daemon 在线时查路由（CAS/B1 都算注册）；离线时查 store 里的真实
+/// worktree。给 Kimi Code 的 worktree 校验用，避免它直接对虚拟路径做
+/// realpath（WinFSP 目录挂载下 Node 原生 realpath 返回 UNKNOWN）。
+fn cmd_worktree_status(
+    cfg: &DaemonConfig,
+    name: &str,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        bail!("invalid worktree name: {name:?}");
+    }
+    let real = cfg.store_root.join("cas-wt").join(name);
+    let (registered, source) = match pipe::call(
+        &cfg.pipe_name,
+        &PipeRequest::Status,
+        Duration::from_millis(800),
+    ) {
+        Ok(value) => {
+            let found = value["status"]["worktrees"]
+                .as_array()
+                .is_some_and(|ws| ws.iter().any(|w| w["name"].as_str() == Some(name)));
+            (found, "daemon")
+        }
+        Err(_) => (real.join(".git").is_file(), "offline"),
+    };
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "name": name,
+                "registered": registered,
+                "source": source,
+                "real_worktree": real.display().to_string(),
+            }))?
+        );
+    } else {
+        println!("worktree {name}: registered={registered} ({source})");
     }
     Ok(())
 }
@@ -855,6 +913,14 @@ fn cmd_gc(
         for upper in &gc_plan.orphan_uppers {
             println!("  orphan upper wt-{} ({})", upper.worktree_id, upper.dir);
         }
+        for meta in &gc_plan.orphan_cas_meta {
+            println!("  orphan cas-meta {}", meta.name);
+        }
+        println!(
+            "  cache          {} files, {} MB",
+            gc_plan.cache_files,
+            gc_plan.cache_bytes / (1024 * 1024)
+        );
         for template in &gc_plan.old_templates {
             println!(
                 "  old template {} @ {} ({}d, {})",

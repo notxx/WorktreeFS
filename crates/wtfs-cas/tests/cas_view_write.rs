@@ -244,6 +244,47 @@ fn rename_file_moves_content_and_records_whiteout() {
 }
 
 #[test]
+fn rename_identical_upper_over_lower_collapses_to_manifest() {
+    let mut fx = fixture();
+    let content = fx.view.read("README.md").unwrap().unwrap();
+    std::fs::write(fx.upper_root.join("tmp-save.txt"), &content).unwrap();
+    fx.view.rename("tmp-save.txt", "README.md").unwrap();
+    assert!(
+        !fx.upper_root.join("README.md").exists(),
+        "identical rename must not leave an upper copy"
+    );
+    assert!(!fx.upper_root.join("tmp-save.txt").exists());
+    assert!(matches!(
+        fx.view.resolve("README.md").unwrap(),
+        CasResolution::CasFile
+    ));
+    assert!(fx.view.stat("README.md").unwrap().is_some());
+}
+
+#[test]
+fn rename_identical_upper_over_lower_case_insensitive() {
+    let mut fx = fixture();
+    let content = fx.view.read("README.md").unwrap().unwrap();
+    std::fs::write(fx.upper_root.join("tmp-case.txt"), &content).unwrap();
+    // 模拟 WinFSP 传入大写目录/文件：应规范到 manifest 的 README.md。
+    fx.view.rename("tmp-case.txt", "README.MD").unwrap();
+    assert!(!fx.upper_root.join("README.md").exists());
+    assert!(matches!(
+        fx.view.resolve("README.md").unwrap(),
+        CasResolution::CasFile
+    ));
+}
+
+#[test]
+fn rename_different_upper_over_lower_keeps_upper() {
+    let mut fx = fixture();
+    std::fs::write(fx.upper_root.join("tmp-save.txt"), b"changed\n").unwrap();
+    fx.view.rename("tmp-save.txt", "README.md").unwrap();
+    assert!(fx.upper_root.join("README.md").is_file());
+    assert_eq!(fx.view.read("README.md").unwrap().unwrap(), b"changed\n");
+}
+
+#[test]
 fn rename_directory_with_lower_content_is_exdev() {
     let mut fx = fixture();
     // manifest 有内容的目录 → EXDEV（M12 语义；VFS 映射 STATUS_NOT_SAME_DEVICE）。

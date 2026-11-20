@@ -137,6 +137,17 @@ impl Manifest {
         self.files.get(path)
     }
 
+    /// 大小写不敏感的规范路径（Windows 视图；manifest 键保留 git 原样）。
+    pub fn canonical_path(&self, path: &str) -> Option<String> {
+        if self.files.contains_key(path) {
+            return Some(path.to_string());
+        }
+        self.files
+            .keys()
+            .find(|candidate| candidate.eq_ignore_ascii_case(path))
+            .cloned()
+    }
+
     /// 路径是否为派生目录（不含根；根恒为目录）。
     pub fn has_dir(&self, path: &str) -> bool {
         path.is_empty() || self.dirs.contains(path)

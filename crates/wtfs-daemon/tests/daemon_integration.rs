@@ -256,6 +256,28 @@ fn real_mount_git_worktree_add_through_daemon() {
     assert_eq!(report.removed_uppers, 1, "report: {}", report.summary());
 }
 
+#[test]
+fn cas_views_recover_after_daemon_restart_without_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = init_repo(dir.path());
+    let cfg = test_config(dir.path(), &repo);
+    let real = cfg.store_root.join("cas-wt").join("wt-1");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    wtfs_cas::add_worktree_no_checkout(&repo, &real, "feat/recover")
+        .expect("create real CAS worktree");
+
+    // 模拟 unmount/崩溃后的重启：store 里已有真实 worktree，但内存路由为空。
+    let daemon = Daemon::start_without_mount(cfg.clone()).expect("daemon start");
+    let report = daemon.status();
+    let wt = report
+        .worktrees
+        .iter()
+        .find(|w| w.name == "wt-1")
+        .expect("CAS view must be recovered from store/cas-wt");
+    assert_eq!(wt.state, "ready (cas)", "report: {report:?}");
+    daemon.shutdown();
+}
+
 fn count_files(dir: &Path) -> usize {
     let mut count = 0;
     let mut stack = vec![dir.to_path_buf()];

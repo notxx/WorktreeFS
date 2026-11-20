@@ -47,7 +47,7 @@ use parking_lot::Mutex;
 
 use crate::cache::HydrationCache;
 use crate::cat_file::CatFile;
-use crate::manifest::{EntryKind, Manifest};
+use crate::manifest::{EntryKind, Manifest, ManifestFile};
 use crate::markers::MarkerLog;
 use crate::{
     CasStat, DEFAULT_VOLUME_SERIAL, Error, FIXED_STAT_EPOCH_UNIX_NS, MODE_DIR, MODE_REGULAR,
@@ -869,6 +869,17 @@ impl CasView {
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         validate_relative_path(from)?;
         validate_relative_path(to)?;
+        // WinFSP 的 rename 目标可能继承内核目录项的大小写（如 SRC/f1.txt），
+        // 而 manifest 键是 git 原样的大小写；先规范到 manifest 路径。
+        let from = self
+            .manifest
+            .canonical_path(from)
+            .unwrap_or_else(|| from.to_string());
+        let to = self
+            .manifest
+            .canonical_path(to)
+            .unwrap_or_else(|| to.to_string());
+        let (from, to) = (from.as_str(), to.as_str());
         self.invalidate_upper();
         if from == to {
             return Ok(());
@@ -924,6 +935,22 @@ impl CasView {
             }
             _ => unreachable!("checked above"),
         }
+        // 目标本身是 lower 路径且新内容与 lower 完全一致：丢弃 upper，
+        // 让视图回落 lower（编辑器“写临时文件再 rename”的常见保存方式）。
+        tracing::debug!(
+            from = %from,
+            to = %to,
+            has_manifest_target = self.manifest.file(to).is_some(),
+            "cas rename collapse check"
+        );
+        let collapsed = match self.manifest.file(to) {
+            Some(f) if upper_matches_manifest(&to_upper, f) => {
+                std::fs::remove_file(&to_upper)?;
+                true
+            }
+            _ => false,
+        };
+        tracing::debug!(from = %from, to = %to, collapsed, "cas rename result");
         if self.manifest.has_file_or_dir(from) {
             self.markers.add(from)?;
             self.set_file_state(from, FileState::Deleted);
@@ -931,7 +958,11 @@ impl CasView {
             self.remove_file_state(from);
         }
         self.markers.remove(to)?;
-        self.set_file_state(to, FileState::Upper);
+        if collapsed {
+            self.set_file_state(to, FileState::Lower);
+        } else {
+            self.set_file_state(to, FileState::Upper);
+        }
         Ok(())
     }
 
@@ -1079,6 +1110,42 @@ fn normalize_manifest_identical_mtime(path: &std::path::Path, epoch_ns: i64) {
                     + std::time::Duration::from_nanos(epoch_ns.max(0) as u64),
             )
         });
+}
+
+/// upper 文件内容是否与 manifest entry 完全一致（git blob sha1）。
+fn upper_matches_manifest(path: &std::path::Path, f: &ManifestFile) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != f.size {
+        tracing::debug!(
+            path = %path.display(),
+            upper_size = meta.len(),
+            manifest_size = f.size,
+            "upper_matches_manifest: size mismatch"
+        );
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    match git_blob_oid_reader(f.size, &mut file) {
+        Ok(oid) => {
+            if oid != f.oid {
+                tracing::debug!(
+                    path = %path.display(),
+                    upper_oid = %oid,
+                    manifest_oid = %f.oid,
+                    "upper_matches_manifest: oid mismatch"
+                );
+            }
+            oid == f.oid
+        }
+        Err(e) => {
+            tracing::debug!(path = %path.display(), error = %e, "upper_matches_manifest: hash failed");
+            false
+        }
+    }
 }
 
 /// git blob 的对象 id：sha1(`blob <len>\0` + 内容)——写路径 dedupe 与

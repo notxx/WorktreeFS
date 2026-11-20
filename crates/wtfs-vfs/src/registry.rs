@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use wtfs_cas::{CasViewConfig, Manifest};
 use wtfs_core::{
@@ -96,18 +97,22 @@ impl VfsRegistry {
 
     /// 注册（或重开）一个已构造好的 overlay。daemon（M4）恢复既有注册与
     /// 测试注入都用它；同名（大小写不敏感）重复注册幂等（返回既有实例）。
+    /// 显式 CAS 流程已接管的名称不会被 B1 注册覆盖。
     pub fn register(&self, name: impl Into<String>, overlay: Arc<Overlay>) -> Arc<Overlay> {
         let name = name.into();
         let key = name.to_ascii_lowercase();
-        match self.get(&name) {
-            // 同名 B1 overlay 已在（崩溃恢复/重开路径）：幂等返回既有实例。
-            Some(existing) => existing,
-            None => {
-                let entry = RegistryEntry {
-                    name: name.clone(),
+        match self.backends.entry(key) {
+            Entry::Occupied(entry) => match &entry.get().backend {
+                // 同名 B1 overlay 已在（崩溃恢复/重开路径）：幂等返回既有实例。
+                ViewBackend::Overlay(existing) => existing.clone(),
+                // CAS 路由优先：watcher 的 B1 注册不得覆盖显式注册。
+                ViewBackend::Cas(_) => overlay,
+            },
+            Entry::Vacant(slot) => {
+                slot.insert(RegistryEntry {
+                    name,
                     backend: ViewBackend::Overlay(overlay.clone()),
-                };
-                self.backends.insert(key, entry);
+                });
                 overlay
             }
         }
@@ -181,8 +186,15 @@ impl VfsRegistry {
     /// base ref；缺失则回退主仓库 HEAD；resolve 失败 → 无模板（全量 copy），
     /// worktree 仍然正确。
     pub fn auto_register(&self, name: &str) -> wtfs_core::Result<Arc<Overlay>> {
-        if let Some(existing) = self.get(name) {
-            return Ok(existing);
+        match self.get_backend(name) {
+            Some(ViewBackend::Overlay(existing)) => return Ok(existing),
+            // 显式 CAS 视图优先：watcher 不得补注册 B1 覆盖它。
+            Some(ViewBackend::Cas(_)) => {
+                return Err(wtfs_core::Error::Overlay(format!(
+                    "worktree {name:?} already registered as a CAS view"
+                )));
+            }
+            None => {}
         }
         // worktree 名必须是单一路径组件（挂载根的一级目录名）。
         if name.contains('/') || name.contains('\\') {
@@ -224,7 +236,16 @@ impl VfsRegistry {
             Err(e) => return Err(e),
         };
         let overlay = Arc::new(overlay);
-        Ok(self.register(name, overlay))
+        let registered = self.register(name, overlay.clone());
+        // 注册窗口内 CAS 抢先接管：register 不覆盖 CAS，本次 B1 注册未生效。
+        if Arc::ptr_eq(&registered, &overlay)
+            && matches!(self.get_backend(name), Some(ViewBackend::Cas(_)))
+        {
+            return Err(wtfs_core::Error::Overlay(format!(
+                "worktree {name:?} already registered as a CAS view"
+            )));
+        }
+        Ok(registered)
     }
 
     /// 注销（merge/teardown 后 gc；daemon 用）。仅移除路由映射；upper 文件
@@ -429,6 +450,17 @@ mod tests {
         assert_eq!(state, DedupeState::New);
     }
 
+    fn register_test_cas(reg: &Arc<VfsRegistry>, dir: &std::path::Path, name: &str) {
+        let real = dir.join(format!("real-{name}"));
+        std::fs::create_dir_all(&real).unwrap();
+        let manifest = Arc::new(Manifest::parse(b"", "deadbeef").unwrap());
+        let shared = Arc::new(CasShared {
+            cat: Arc::new(wtfs_cas::CatFile::new(dir.join("repo"))),
+            cache: Arc::new(wtfs_cas::HydrationCache::open(dir.join("store"))),
+        });
+        register_cas_worktree(reg, name, &real, manifest, shared).unwrap();
+    }
+
     #[test]
     fn register_cas_overrides_auto_registered_b1() {
         let dir = tempfile::tempdir().unwrap();
@@ -437,16 +469,33 @@ mod tests {
         reg.auto_register("wt-1").unwrap();
         assert!(reg.get("wt-1").is_some());
 
-        let real = dir.path().join("real-wt");
-        std::fs::create_dir_all(&real).unwrap();
-        let manifest = Arc::new(Manifest::parse(b"", "deadbeef").unwrap());
-        let shared = Arc::new(CasShared {
-            cat: Arc::new(wtfs_cas::CatFile::new(dir.path().join("repo"))),
-            cache: Arc::new(wtfs_cas::HydrationCache::open(dir.path().join("store"))),
-        });
-        register_cas_worktree(&reg, "wt-1", &real, manifest, shared)
-            .expect("CAS must override a watcher auto-registered B1 overlay");
+        register_test_cas(&reg, dir.path(), "wt-1");
         assert!(reg.get("wt-1").is_none(), "B1 route must be replaced");
         assert!(reg.get_backend("wt-1").unwrap().as_cas().is_some());
+    }
+
+    #[test]
+    fn auto_register_does_not_replace_cas_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        register_test_cas(&reg, dir.path(), "wt-2");
+
+        let err = match reg.auto_register("wt-2") {
+            Ok(_) => panic!("auto_register must refuse an existing CAS route"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("CAS"), "unexpected error: {err}");
+        assert!(reg.get_backend("wt-2").unwrap().as_cas().is_some());
+        assert!(reg.get("wt-2").is_none());
+    }
+
+    #[test]
+    fn b1_register_does_not_overwrite_cas_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path());
+        register_test_cas(&reg, dir.path(), "wt-3");
+        let stray = reg.auto_register("stray").unwrap();
+        reg.register("wt-3", stray);
+        assert!(reg.get_backend("wt-3").unwrap().as_cas().is_some());
     }
 }

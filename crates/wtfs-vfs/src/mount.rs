@@ -145,9 +145,8 @@ pub fn mount_directory(
     // 加载 WinFSP DLL（PATH 或注册表安装目录；delayload 需要模块已驻留）。
     crate::win::ensure_winfsp_runtime()?;
 
-    // WinFSP 要求挂载点目录不存在（FILE_CREATE）：移除调用方预建的空目录，
-    // 卸载时恢复。
-    let restore = if mount_point.exists() {
+    // WinFSP 要求挂载点目录不存在（FILE_CREATE）：移除调用方预建的空目录。
+    if mount_point.exists() {
         let is_empty = std::fs::read_dir(mount_point)
             .map(|mut rd| rd.next().is_none())
             .unwrap_or(false);
@@ -161,12 +160,11 @@ pub fn mount_directory(
             ));
         }
         std::fs::remove_dir(mount_point).map_err(FspError::from)?;
-        Some(mount_point.to_path_buf())
-    } else {
-        None
-    };
-
-    let needs_restore = restore.is_some();
+    }
+    // Tower 契约：卸载（或挂载失败）后必须留下真实的空
+    // `<repo>/.tower/worktrees`，即使挂载前它并不存在。
+    let restore = Some(mount_point.to_path_buf());
+    let needs_restore = true;
     match mount_inner(mount_point, registry, restore) {
         Ok(volume) => Ok(volume),
         Err(e) => {

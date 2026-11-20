@@ -68,6 +68,82 @@ pub struct WorktreeStatus {
     pub state: String,
 }
 
+/// `git -C <dir> <args>` 成功返回 stdout。
+fn git_stdout(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
+    let out = wtfs_core::hidden_command("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| anyhow::anyhow!("spawn git: {e}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// daemon 启动时恢复 `store/cas-wt/*` 的 CAS 视图。
+///
+/// CAS 路由只存在内存里；unmount / 崩溃后重启若不恢复，真实 worktree
+/// 仍在 git 注册表中但虚拟路径消失，且 `worktree-add` 会因目录已存在
+/// 拒绝重建。这里按真实 worktree 的 HEAD 重建 manifest 与视图。
+fn recover_cas_views(cfg: &DaemonConfig, registry: &VfsRegistry) {
+    let cas_root = cfg.store_root.join("cas-wt");
+    let entries = match std::fs::read_dir(&cas_root) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    let mut shared: Option<Arc<CasShared>> = None;
+    for entry in entries.flatten() {
+        let real = entry.path();
+        if !real.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            continue;
+        }
+        if !real.join(".git").is_file() {
+            continue;
+        }
+        let head = match git_stdout(&real, &["rev-parse", "HEAD"]) {
+            Ok(head) => head.trim().to_string(),
+            Err(e) => {
+                tracing::warn!(worktree = %name, error = %e, "skip CAS recovery: HEAD unavailable");
+                continue;
+            }
+        };
+        if head.is_empty() {
+            continue;
+        }
+        let manifest = match Manifest::load(&cfg.repo_root, &head) {
+            Ok(manifest) => Arc::new(manifest),
+            Err(e) => {
+                tracing::warn!(worktree = %name, head = %head, error = %e, "skip CAS recovery: manifest load failed");
+                continue;
+            }
+        };
+        let shared = shared
+            .get_or_insert_with(|| {
+                Arc::new(CasShared {
+                    cat: Arc::new(CatFile::new(&cfg.repo_root)),
+                    cache: Arc::new(HydrationCache::open(&cfg.store_root)),
+                })
+            })
+            .clone();
+        match register_cas_worktree(registry, &name, &real, manifest, shared) {
+            Ok(cas) => {
+                cas.set_absorbing(false);
+                tracing::info!(worktree = %name, head = %head, "recovered CAS view");
+            }
+            Err(e) => tracing::warn!(worktree = %name, error = %e, "CAS recovery failed"),
+        }
+    }
+}
+
 impl Daemon {
     /// 启动：挂载 + watcher（测试可用 [`Daemon::start_without_mount`] 只起
     /// watcher/管道，无需 WinFSP）。
@@ -87,6 +163,7 @@ impl Daemon {
         let mut vfs_cfg = VfsConfig::new(&cfg.repo_root, &cfg.store_root);
         vfs_cfg.dedupe_enabled = cfg.dedupe_enabled;
         let registry = Arc::new(VfsRegistry::open(vfs_cfg)?);
+        recover_cas_views(&cfg, registry.as_ref());
 
         let volume = if mount {
             // 挂载点父目录（.tower/）由 Tower 预建；缺则补建。挂载点目录本身

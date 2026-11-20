@@ -23,6 +23,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 
+/// hydration 缓存默认保留上限；`wtfs gc` 离线时按 mtime 逐出到该预算内。
+pub const DEFAULT_CACHE_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
 /// GC 上下文。`registry`/`mounted` 语义见模块文档。
 pub struct GcContext<'a> {
     pub mount_root: &'a Path,
@@ -41,6 +44,11 @@ pub struct DeadDir {
     pub worktree_id: i64,
     /// `no .git` / `unregistered`。
     pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OrphanCasMeta {
+    pub name: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -64,23 +72,31 @@ pub struct OldTemplate {
 pub struct GcPlan {
     pub dead_dirs: Vec<DeadDir>,
     pub orphan_uppers: Vec<OrphanUpper>,
+    pub orphan_cas_meta: Vec<OrphanCasMeta>,
     pub old_templates: Vec<OldTemplate>,
+    pub cache_bytes: u64,
+    pub cache_files: usize,
 }
 
 impl GcPlan {
     pub fn is_empty(&self) -> bool {
         self.dead_dirs.is_empty()
             && self.orphan_uppers.is_empty()
+            && self.orphan_cas_meta.is_empty()
             && self.old_templates.is_empty()
+            && self.cache_bytes == 0
     }
 
     /// 人读摘要（CLI 输出用）。
     pub fn summary(&self) -> String {
         format!(
-            "dead dirs: {}, orphan uppers: {}, old templates: {}",
+            "dead dirs: {}, orphan uppers: {}, orphan cas-meta: {}, old templates: {}, cache: {} files / {} MB",
             self.dead_dirs.len(),
             self.orphan_uppers.len(),
-            self.old_templates.len()
+            self.orphan_cas_meta.len(),
+            self.old_templates.len(),
+            self.cache_files,
+            self.cache_bytes / (1024 * 1024)
         )
     }
 }
@@ -89,15 +105,23 @@ impl GcPlan {
 pub struct GcReport {
     pub removed_dead_dirs: usize,
     pub removed_uppers: usize,
+    pub removed_cas_meta: usize,
     pub removed_templates: usize,
+    pub removed_cache_files: u64,
+    pub removed_cache_bytes: u64,
     pub errors: Vec<String>,
 }
 
 impl GcReport {
     pub fn summary(&self) -> String {
         let mut s = format!(
-            "removed: {} dead dirs, {} orphan uppers, {} templates",
-            self.removed_dead_dirs, self.removed_uppers, self.removed_templates
+            "removed: {} dead dirs, {} orphan uppers, {} cas-meta, {} templates, {} cache files ({} MB)",
+            self.removed_dead_dirs,
+            self.removed_uppers,
+            self.removed_cas_meta,
+            self.removed_templates,
+            self.removed_cache_files,
+            self.removed_cache_bytes / (1024 * 1024)
         );
         if !self.errors.is_empty() {
             s.push_str(&format!("; {} errors", self.errors.len()));
@@ -157,6 +181,30 @@ pub fn plan(ctx: &GcContext<'_>) -> anyhow::Result<GcPlan> {
             });
         }
     }
+
+    let cas_meta_root = ctx.store_root.join("cas-meta");
+    if let Ok(entries) = std::fs::read_dir(&cas_meta_root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !entry.path().is_dir() {
+                continue;
+            }
+            if ctx
+                .registry
+                .is_some_and(|registry| registry.get_backend(&name).is_some())
+            {
+                continue;
+            }
+            if ctx.store_root.join("cas-wt").join(&name).is_dir() {
+                continue;
+            }
+            gc_plan.orphan_cas_meta.push(OrphanCasMeta { name });
+        }
+    }
+    let (cache_bytes, cache_files) =
+        wtfs_cas::HydrationCache::open(ctx.store_root).cached_usage();
+    gc_plan.cache_bytes = cache_bytes;
+    gc_plan.cache_files = cache_files;
 
     if let Some(conn) = &conn {
         gc_plan.old_templates = old_templates(conn, referenced, ctx.max_age)?;
@@ -237,6 +285,35 @@ pub fn apply(ctx: &GcContext<'_>, gc_plan: &GcPlan) -> anyhow::Result<GcReport> 
         // `dir` 是 `<store>/worktrees/wt-<id>` 本身，已整体删除；其父目录
         // 是所有 worktree 共享的 worktrees 根，保留不动。
         report.removed_uppers += 1;
+    }
+
+    for meta in &gc_plan.orphan_cas_meta {
+        let live = ctx
+            .registry
+            .is_some_and(|registry| registry.get_backend(&meta.name).is_some());
+        if live || ctx.store_root.join("cas-wt").join(&meta.name).is_dir() {
+            continue;
+        }
+        let dir = ctx.store_root.join("cas-meta").join(&meta.name);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => report.removed_cas_meta += 1,
+            Err(_) if !dir.exists() => report.removed_cas_meta += 1,
+            Err(e) => report
+                .errors
+                .push(format!("remove cas-meta {}: {e}", dir.display())),
+        }
+    }
+
+    // 离线才做缓存逐出：daemon 在线时其他线程可能正在 hydrate。
+    if ctx.registry.is_none() {
+        match wtfs_cas::HydrationCache::open(ctx.store_root).gc(DEFAULT_CACHE_MAX_BYTES) {
+            Ok(cache_report) => {
+                report.removed_cache_files =
+                    cache_report.removed_files + cache_report.removed_tmp;
+                report.removed_cache_bytes = cache_report.removed_bytes;
+            }
+            Err(e) => report.errors.push(format!("gc hydration cache: {e}")),
+        }
     }
 
     for template in &gc_plan.old_templates {
@@ -626,5 +703,44 @@ mod tests {
         };
         let gc_plan = plan(&gc_ctx).unwrap();
         assert!(gc_plan.is_empty());
+    }
+
+    #[test]
+    fn orphan_cas_meta_is_planned_and_removed() {
+        let l = layout();
+        let meta = l.store_root.join("cas-meta").join("wt-7");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::write(meta.join("markers.log"), b"x").unwrap();
+        let gc_ctx = ctx(&l, None, false);
+        let gc_plan = plan(&gc_ctx).unwrap();
+        assert!(gc_plan.orphan_cas_meta.iter().any(|m| m.name == "wt-7"));
+        let report = apply(&gc_ctx, &gc_plan).unwrap();
+        assert_eq!(report.removed_cas_meta, 1);
+        assert!(!meta.exists());
+    }
+
+    #[test]
+    fn cas_meta_with_real_worktree_is_kept() {
+        let l = layout();
+        let meta = l.store_root.join("cas-meta").join("wt-8");
+        std::fs::create_dir_all(&meta).unwrap();
+        std::fs::create_dir_all(l.store_root.join("cas-wt").join("wt-8")).unwrap();
+        let gc_ctx = ctx(&l, None, false);
+        let gc_plan = plan(&gc_ctx).unwrap();
+        assert!(!gc_plan.orphan_cas_meta.iter().any(|m| m.name == "wt-8"));
+    }
+
+    #[test]
+    fn gc_sweeps_hydration_tmp_files() {
+        let l = layout();
+        let shard = l.store_root.join("cas-cache").join("aa");
+        std::fs::create_dir_all(&shard).unwrap();
+        let tmp = shard.join(".tmp-1-1");
+        std::fs::write(&tmp, b"x").unwrap();
+        let gc_ctx = ctx(&l, None, false);
+        let gc_plan = plan(&gc_ctx).unwrap();
+        let report = apply(&gc_ctx, &gc_plan).unwrap();
+        assert!(!tmp.exists());
+        assert!(report.removed_cache_files >= 1);
     }
 }

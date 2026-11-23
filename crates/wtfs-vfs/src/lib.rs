@@ -48,3 +48,14 @@ pub use context::{FileContext, WtfsContext};
 pub use mount::{MountedVolume, mount_directory};
 pub use notify::{NotifyEvent, NotifyHub};
 pub use registry::{VfsConfig, VfsRegistry, register_cas_worktree};
+
+/// 预检 WinFSP 运行时：缺失时返回可直接展示给用户的错误。
+///
+/// 真正加载 DLL 的逻辑在 [`win::ensure_winfsp_runtime`]；这里只把底层
+/// NTSTATUS 变成用户能行动的提示，供 CLI/daemon 在启动阶段调用。
+pub fn preflight_winfsp() -> Result<(), String> {
+    win::ensure_winfsp_runtime().map_err(|_| {
+        "WinFSP runtime not found (winfsp-x64.dll); install WinFSP 2.x from https://winfsp.dev/"
+            .to_string()
+    })
+}

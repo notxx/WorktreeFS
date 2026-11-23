@@ -476,6 +476,10 @@ pub fn run_foreground(cfg: DaemonConfig) -> anyhow::Result<()> {
         tracing::error!(error = %e, "git preflight failed");
         return Err(anyhow::anyhow!("{e}"));
     }
+    if let Err(e) = wtfs_vfs::preflight_winfsp() {
+        tracing::error!(error = %e, "WinFSP preflight failed");
+        return Err(anyhow::anyhow!("{e}"));
+    }
     let daemon = Daemon::start(cfg)?;
     let report = daemon.status();
     tracing::info!(

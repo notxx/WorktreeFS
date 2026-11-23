@@ -559,6 +559,10 @@ fn cmd_detect(
             }
             _ => reason = Some("not-a-git-repo"),
         }
+        if supported && wtfs_daemon::preflight_winfsp().is_err() {
+            supported = false;
+            reason = Some("winfsp-not-found");
+        }
     }
 
     let out = serde_json::json!({
@@ -736,6 +740,9 @@ fn cmd_mount(cfg: &DaemonConfig, base: Option<&str>, wait_secs: u64, json: bool)
     }
 
     ensure_git(&cfg.repo_root)?;
+    if let Err(e) = wtfs_daemon::preflight_winfsp() {
+        bail!("{e}");
+    }
     // 模板预建（缺模板不阻塞 mount：FS 会走全量 copy 兜底，但显式建一次
     // 能让首个 worktree 直接 dedupe）。
     if let Some(base_ref) = base {

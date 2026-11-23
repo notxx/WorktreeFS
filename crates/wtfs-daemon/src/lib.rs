@@ -36,6 +36,7 @@ pub mod worktree_config;
 
 pub use config::{DaemonConfig, DEFAULT_PIPE_NAME, DEFAULT_POLL_INTERVAL_MS, DEFAULT_TEMPLATE_MAX_AGE_DAYS};
 pub use daemon::{run_foreground, Daemon, StatusReport, WorktreeStatus};
+pub use wtfs_vfs::preflight_winfsp;
 pub use gc::{GcContext, GcPlan, GcReport};
 pub use pipe::{PipeControl, PipeRequest, PipeServer};
 pub use watcher::IndexWatcher;

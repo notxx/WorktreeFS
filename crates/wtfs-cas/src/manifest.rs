@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-
 use crate::gitx::{require_ok, run_git};
 use crate::{Error, Result, validate_relative_path};
 
@@ -39,12 +38,17 @@ pub struct ManifestFile {
     pub size: u64,
 }
 
-/// manifest：文件表 + 目录集合 + 每目录直接子项（构建一次，只读共享）。
+/// manifest：文件表 + 目录集合 + 每目录直接子项 + 小写规范化索引
+/// （构建一次，只读共享）。
 #[derive(Debug, Clone)]
 pub struct Manifest {
     commit: String,
     files: BTreeMap<String, ManifestFile>,
     dirs: HashSet<String>,
+    /// 小写路径 → 原样路径（Windows 大小写不敏感视图的 O(1) 规范化索引；
+    /// 大小写碰撞对取路径序首个，保证确定性）。
+    lower_files: HashMap<String, String>,
+    lower_dirs: HashMap<String, String>,
     children: HashMap<String, BTreeMap<String, EntryKind>>,
     total_size: u64,
 }
@@ -99,9 +103,12 @@ impl Manifest {
                 },
             );
         }
+        let dirs = derive_dirs(&files);
         Ok(Self {
             commit: commit.to_string(),
-            dirs: derive_dirs(&files),
+            lower_files: lower_index(files.keys()),
+            lower_dirs: lower_index(dirs.iter()),
+            dirs,
             children: derive_children(&files),
             files,
             total_size,
@@ -137,15 +144,24 @@ impl Manifest {
         self.files.get(path)
     }
 
-    /// 大小写不敏感的规范路径（Windows 视图；manifest 键保留 git 原样）。
+    /// 大小写不敏感的规范文件路径（Windows 视图；manifest 键保留 git
+    /// 原样）。精确命中优先，未命中查小写索引——O(1)。
     pub fn canonical_path(&self, path: &str) -> Option<String> {
         if self.files.contains_key(path) {
             return Some(path.to_string());
         }
-        self.files
-            .keys()
-            .find(|candidate| candidate.eq_ignore_ascii_case(path))
-            .cloned()
+        self.lower_files.get(&path.to_ascii_lowercase()).cloned()
+    }
+
+    /// 大小写不敏感的规范目录路径（`""` 恒为根；非目录返回 None）。
+    pub fn canonical_dir(&self, path: &str) -> Option<String> {
+        if path.is_empty() {
+            return Some(String::new());
+        }
+        if self.dirs.contains(path) {
+            return Some(path.to_string());
+        }
+        self.lower_dirs.get(&path.to_ascii_lowercase()).cloned()
     }
 
     /// 路径是否为派生目录（不含根；根恒为目录）。
@@ -168,6 +184,39 @@ impl Manifest {
     /// whiteout 的判定）。
     pub fn has_file_or_dir(&self, path: &str) -> bool {
         self.files.contains_key(path) || self.dirs.contains(path)
+    }
+
+    /// 检测 `<commit>` 的 `.gitattributes` 是否声明了本方案不支持的工作
+    /// 树转换：`filter=lfs` → `lfs-not-supported`、`working-tree-encoding`
+    /// → `working-tree-encoding-not-supported`。无该文件（或无法读取）
+    /// / 无命中返回 None——挂载前校验与 `wtfs detect --json` 的不兼容
+    /// 原因来源。
+    pub fn has_unsupported_attributes(repo: &Path, commit: &str) -> Option<String> {
+        let out = run_git(
+            repo,
+            &["cat-file", "blob", &format!("{commit}:.gitattributes")],
+        )
+        .ok()?;
+        if !out.ok() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            // 行首 token 是路径模式（如 `*.bin`），其后才是属性列表。
+            for attr in line.split_whitespace().skip(1) {
+                if attr == "filter=lfs" {
+                    return Some("lfs-not-supported".into());
+                }
+                if attr.starts_with("working-tree-encoding=") {
+                    return Some("working-tree-encoding-not-supported".into());
+                }
+            }
+        }
+        None
     }
 }
 
@@ -206,6 +255,16 @@ fn parse_meta(meta: &str, path: &str) -> Result<(u32, String, u64)> {
         size_text.parse::<u64>().map_err(|_| bad())?
     };
     Ok((mode, oid.to_string(), size))
+}
+
+/// 键集的小写规范化索引（小写 → 原样；大小写碰撞取首个，保证确定性）。
+fn lower_index<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for path in paths {
+        map.entry(path.to_ascii_lowercase())
+            .or_insert_with(|| path.clone());
+    }
+    map
 }
 
 /// 文件路径 → 全部祖先目录集合（不含根）。

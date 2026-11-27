@@ -1,4 +1,4 @@
-//! daemon 集成测试（M4/M0 验收，spec §6.3）。
+//! daemon 集成测试（M4/M0 验收，spec §6.3；多项目并发服务，spec §2.2）。
 //!
 //! * [`daemon_watches_index_and_switches_ready_without_mount`]：无需 WinFSP，
 //!   真实 git 仓库 + `git worktree add`（daemon 未挂载时退化为真实目录），
@@ -9,6 +9,12 @@
 //!   `<repo>/.tower/worktrees`，`git worktree add` 经 FS dedupe，ready 后
 //!   `git status` 干净，编辑报 ` M`，remove/unmount 干净退出。
 //!   运行：`cargo test -p wtfs-daemon --test daemon_integration -- --ignored`
+//! * [`cas_views_recover_after_daemon_restart_without_mount`]：CAS 视图
+//!   崩溃重启恢复。
+//! * [`two_repo_daemons_serve_derived_pipes_independently`]：两个独立仓库
+//!   各自派生管道并发运行互不干扰；跨仓库信封请求被拒绝。
+//! * [`hub_serves_two_repos_over_one_pipe`]：`MultiRepoHub` 单管道同时
+//!   托管两个仓库（懒加载 / 汇总 / 单仓卸载 / 整体停机）。
 
 #![cfg(windows)]
 
@@ -19,7 +25,9 @@ use std::time::{Duration, Instant};
 
 use wtfs_core::{OverlayStore, SqliteTemplateStore, TemplateSpec, TemplateStore, WorktreeState};
 use wtfs_daemon::config::DaemonConfig;
-use wtfs_daemon::Daemon;
+use wtfs_daemon::hub::{HubConfig, MultiRepoHub};
+use wtfs_daemon::pipe;
+use wtfs_daemon::{Daemon, PipeRequest};
 
 fn git(repo: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new("git")
@@ -73,6 +81,17 @@ fn test_config(base: &Path, repo: &Path) -> DaemonConfig {
     cfg
 }
 
+/// 多项目测试的隔离配置：store/log/run 全落 tempdir，管道沿用 for_repo
+/// 派生的 `\\.\pipe\wtfs-<repo-id>`（tempdir 路径唯一 → 天然隔离）。
+fn isolated_config(base: &Path, repo: &Path) -> DaemonConfig {
+    let mut cfg = DaemonConfig::for_repo(repo);
+    cfg.store_root = base.join("store");
+    cfg.log_dir = base.join("logs");
+    cfg.run_dir = base.join("run");
+    cfg.poll_interval = Duration::from_millis(100);
+    cfg
+}
+
 fn make_template(cfg: &DaemonConfig, base_ref: &str) {
     let store = SqliteTemplateStore::open(&cfg.store_root).unwrap();
     let template = store
@@ -110,6 +129,10 @@ fn status_of(repo: &Path) -> String {
     let (ok, out) = git(repo, &["status", "--porcelain"]);
     assert!(ok, "git status failed: {out}");
     out.trim().to_string()
+}
+
+fn repo_root_str(repo: &Path) -> String {
+    repo.to_string_lossy().into_owned()
 }
 
 #[test]
@@ -276,6 +299,200 @@ fn cas_views_recover_after_daemon_restart_without_mount() {
         .expect("CAS view must be recovered from store/cas-wt");
     assert_eq!(wt.state, "ready (cas)", "report: {report:?}");
     daemon.shutdown();
+}
+
+/// 多项目（P0）：两个独立仓库各自派生管道并发服务互不干扰；跨仓库信封
+/// 请求被 daemon 拒绝。
+#[test]
+fn two_repo_daemons_serve_derived_pipes_independently() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let repo_a = init_repo(dir_a.path());
+    let repo_b = init_repo(dir_b.path());
+    let cfg_a = isolated_config(dir_a.path(), &repo_a);
+    let cfg_b = isolated_config(dir_b.path(), &repo_b);
+    let pipe_a = cfg_a.pipe_name.clone();
+    let pipe_b = cfg_b.pipe_name.clone();
+    assert_ne!(pipe_a, pipe_b, "派生管道必须按仓库区分");
+
+    let daemon_a = Daemon::start_without_mount(cfg_a).unwrap();
+    let daemon_b = Daemon::start_without_mount(cfg_b).unwrap();
+    let serve_a = {
+        let daemon = daemon_a.clone();
+        std::thread::spawn(move || daemon.serve_until_stopped())
+    };
+    let serve_b = {
+        let daemon = daemon_b.clone();
+        std::thread::spawn(move || daemon.serve_until_stopped())
+    };
+
+    wait_pipe_ready(&pipe_a, &repo_a);
+    wait_pipe_ready(&pipe_b, &repo_b);
+
+    // 各自管道返回各自的仓库信息（并发探活多轮，确认无串台）。
+    for round in 0..3 {
+        for (pipe, repo) in [(&pipe_a, &repo_a), (&pipe_b, &repo_b)] {
+            let value = pipe::call_for_repo(
+                pipe,
+                Some(repo.as_path()),
+                &PipeRequest::Status,
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("round {round}: pipe {pipe} call failed: {e}"));
+            assert_eq!(value["ok"], serde_json::Value::Bool(true), "round {round}: {value}");
+            assert_eq!(
+                value["status"]["repo_root"].as_str(),
+                Some(repo_root_str(repo).as_str()),
+                "round {round}: pipe {pipe} must serve its own repo"
+            );
+        }
+    }
+
+    // 跨仓库请求被拒绝：repo_a 的 daemon 收到指向 repo_b 的信封。
+    let cross = pipe::call_for_repo(
+        &pipe_a,
+        Some(repo_b.as_path()),
+        &PipeRequest::Status,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        cross["ok"],
+        serde_json::Value::Bool(false),
+        "cross-repo request must be rejected: {cross}"
+    );
+    assert!(cross["error"].as_str().unwrap_or("").contains("serves"));
+
+    daemon_a.request_stop();
+    daemon_b.request_stop();
+    serve_a.join().unwrap().unwrap();
+    serve_b.join().unwrap().unwrap();
+}
+
+/// 多项目（P2）：`MultiRepoHub` 单管道同时托管两个仓库——懒加载、Hub 级
+/// 汇总、按仓路由、单仓卸载与整体停机；运行态登记可被 run_state 探活。
+#[test]
+fn hub_serves_two_repos_over_one_pipe() {
+    let base = tempfile::tempdir().unwrap();
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let repo_a = init_repo(dir_a.path());
+    let repo_b = init_repo(dir_b.path());
+
+    let mut hub_cfg = HubConfig::default_user();
+    hub_cfg.wtfs_root = base.path().join("wtfs-root");
+    hub_cfg.pipe_name = format!(r"\\.\pipe\wtfs-test-hub-{}", std::process::id());
+    hub_cfg.idle_timeout = None; // 空闲卸载不干扰本测试
+    let hub_pipe = hub_cfg.pipe_name.clone();
+    let run_dir = hub_cfg.wtfs_root.join("run");
+
+    let hub = MultiRepoHub::start(hub_cfg, false).unwrap();
+    let serve = {
+        let hub = hub.clone();
+        std::thread::spawn(move || hub.serve_until_stopped())
+    };
+
+    // Hub 级 Status：空仓库汇总。
+    let value =
+        pipe::call_for_repo(&hub_pipe, None, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+    assert_eq!(value["hub"], serde_json::Value::Bool(true));
+    assert_eq!(value["repos"].as_array().map(Vec::len), Some(0));
+
+    // 带 repo 的请求 → 懒加载对应 daemon（无挂载模式）；dry-run GC 只读。
+    for repo in [&repo_a, &repo_b] {
+        let value = pipe::call_for_repo(
+            &hub_pipe,
+            Some(repo.as_path()),
+            &PipeRequest::Gc {
+                dry_run: true,
+                max_age_days: None,
+            },
+            Duration::from_secs(30),
+        )
+        .unwrap_or_else(|e| panic!("hub gc call failed: {e}"));
+        assert_eq!(value["ok"], serde_json::Value::Bool(true), "hub gc failed: {value}");
+        assert_eq!(value["gc"]["dry_run"], serde_json::Value::Bool(true));
+    }
+
+    // 单管道汇总两个仓库；带 repo 的 Status 路由到对应 daemon。
+    let value =
+        pipe::call_for_repo(&hub_pipe, None, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+    assert_eq!(value["repos"].as_array().map(Vec::len), Some(2), "{value}");
+    let value = pipe::call_for_repo(
+        &hub_pipe,
+        Some(repo_a.as_path()),
+        &PipeRequest::Status,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        value["status"]["repo_root"].as_str(),
+        Some(repo_root_str(&repo_a).as_str())
+    );
+
+    // hub 写入的 run/<repo-id>.json 可被 run_state 探活（mode = "hub"）。
+    let live = wtfs_daemon::run_state::list_live_daemons(&run_dir);
+    assert_eq!(live.len(), 2, "both repo records must be discoverable");
+    assert!(
+        live.iter()
+            .all(|info| info.status.is_some() && info.record.mode == "hub"),
+        "hub records must be alive with hub mode: {:?}",
+        live.iter().map(|i| (i.record.repo_id.clone(), i.status.clone())).collect::<Vec<_>>()
+    );
+
+    // 单独卸载 repo_a；repo_b 不受影响。
+    let value = pipe::call_for_repo(
+        &hub_pipe,
+        Some(repo_a.as_path()),
+        &PipeRequest::Stop,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(value["ok"], serde_json::Value::Bool(true), "{value}");
+    let value =
+        pipe::call_for_repo(&hub_pipe, None, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+    assert_eq!(value["repos"].as_array().map(Vec::len), Some(1), "{value}");
+    let value = pipe::call_for_repo(
+        &hub_pipe,
+        Some(repo_b.as_path()),
+        &PipeRequest::Status,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        value["status"]["repo_root"].as_str(),
+        Some(repo_root_str(&repo_b).as_str())
+    );
+
+    // 无 repo 的 Stop 关停整个 Hub；随后管道不可达。
+    let value =
+        pipe::call_for_repo(&hub_pipe, None, &PipeRequest::Stop, Duration::from_secs(5)).unwrap();
+    assert_eq!(value["ok"], serde_json::Value::Bool(true), "{value}");
+    serve.join().unwrap().unwrap();
+    assert!(
+        pipe::call(&hub_pipe, &PipeRequest::Status, Duration::from_millis(500)).is_err(),
+        "hub pipe must be unreachable after hub stop"
+    );
+    let live = wtfs_daemon::run_state::list_live_daemons(&run_dir);
+    assert!(live.is_empty(), "hub teardown must clear run records: {live:?}");
+}
+
+/// 等待 per-repo 管道就绪并按仓库归属应答。
+fn wait_pipe_ready(pipe: &str, repo: &Path) {
+    wait_for(
+        Duration::from_secs(10),
+        || {
+            pipe::call_for_repo(
+                pipe,
+                Some(repo),
+                &PipeRequest::Status,
+                Duration::from_millis(400),
+            )
+            .map(|v| v["ok"] == serde_json::Value::Bool(true))
+            .unwrap_or(false)
+        },
+        &format!("pipe {pipe} serving {repo:?}"),
+    );
 }
 
 fn count_files(dir: &Path) -> usize {

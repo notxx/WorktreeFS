@@ -14,8 +14,8 @@ use winfsp::FspError;
 use winfsp::U16CString;
 use windows::Win32::Foundation::STATUS_NOT_SAME_DEVICE;
 use wtfs_core::{
-    Db, DedupeState, MarkerStore, Overlay, OverlayConfig, OverlayStore, Resolution,
-    SqliteOverlayStore, TemplateFile, WorktreeId, marker_root_for_upper,
+    Db, MarkerStore, Overlay, OverlayConfig, OverlayStore, Resolution,
+    SqliteOverlayStore, TemplateFile, WorktreeId,
 };
 
 use crate::context::{
@@ -1405,4 +1405,138 @@ fn staged_spill_set_file_size_updates_spill_eof_and_finalizes_consistently() {
     // 占位 1 + 终裁内容 1 = 2）
     assert_eq!(overlay.io_stats().fsyncs(), 1);
     assert_eq!(overlay.io_stats().upper_writes(), 2);
+}
+
+/// flush 终裁后的暂存句柄续写：在已终裁内容上就地打开（flushed_once），
+/// 前段内容保留，cleanup 后内容 = A+B；cleanup 兜底不得被空内容覆写。
+#[test]
+fn staged_flush_then_append_continues_on_finalized_content() {
+    let fx = fixture();
+    let overlay = fx.registry.get("wt-1").unwrap();
+
+    let fctx = create_file(&fx, "\\wt-1\\b.txt");
+    write(&fx, &fctx, b"first-");
+    // flush 即终裁：upper 已有前段内容
+    let mut info = FileInfo::default();
+    fx.ctx.flush(Some(&fctx), &mut info).unwrap();
+    assert_eq!(
+        overlay.read("b.txt").unwrap().as_deref(),
+        Some(b"first-".as_slice())
+    );
+
+    // 续写落在前段之后（不得重建空暂存把 "first-" 截没）
+    write_at_offset(&fx, &fctx, 6, b"second");
+    assert_eq!(file_info(&fx, &fctx).file_size, 12);
+    cleanup(&fx, fctx, 0);
+
+    assert_eq!(
+        overlay.read("b.txt").unwrap().as_deref(),
+        Some(b"first-second".as_slice())
+    );
+    let md = std::fs::metadata(fx.upper_dir.join("b.txt")).unwrap();
+    assert_eq!(md.len(), 12, "flush 后续写必须在前段内容之上追加");
+}
+
+/// 持句柄 rename：句柄视角路径同步到新名，rename 后继续写落在新路径；
+/// 旧路径不再解析、旧物理文件消失。
+#[test]
+fn rename_updates_handle_rel_and_subsequent_writes_land_on_new_path() {
+    let fx = fixture();
+    let overlay = fx.registry.get("wt-1").unwrap();
+    fx.registry.mark_ready("wt-1").unwrap();
+
+    let fctx = create_file(&fx, "\\wt-1\\n1.txt");
+    write(&fx, &fctx, b"one-");
+    fx.ctx
+        .rename(&fctx, &p("\\wt-1\\n1.txt"), &p("\\wt-1\\n2.txt"), false)
+        .unwrap();
+
+    // rename 后同句柄继续写：落在新路径上
+    write_at_offset(&fx, &fctx, 4, b"two");
+    assert_eq!(file_info(&fx, &fctx).file_size, 7);
+    cleanup(&fx, fctx, 0);
+
+    assert_eq!(
+        overlay.read("n2.txt").unwrap().as_deref(),
+        Some(b"one-two".as_slice())
+    );
+    assert!(sec(&fx, "\\wt-1\\n1.txt").is_err(), "旧路径必须不再解析");
+    assert!(!fx.upper_dir.join("n1.txt").exists(), "旧物理文件必须已搬走");
+    assert_eq!(fx.upper_dir.join("n2.txt").metadata().unwrap().len(), 7);
+}
+
+/// 内存态暂存的超大 SetEndOfFile：先溢写转磁盘 spill 再 set_len（防 OOM），
+/// 头部内容保留、扩张区零填充，终裁后 upper EOF 与内容一致。
+#[test]
+fn set_file_size_beyond_spill_threshold_moves_staged_to_disk() {
+    let fx = fixture();
+    let overlay = fx.registry.get("wt-1").unwrap();
+
+    let fctx = create_file(&fx, "\\wt-1\\big.bin");
+    write(&fx, &fctx, b"head");
+
+    // 超阈值 SetEndOfFile：内存态 resize 会 OOM，必须先转 spill
+    let big = (crate::context::STAGE_SPILL_BYTES + 4096) as u64;
+    let mut info = FileInfo::default();
+    fx.ctx.set_file_size(&fctx, big, false, &mut info).unwrap();
+
+    let spill_count = |fx: &Fixture| {
+        std::fs::read_dir(&fx.upper_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".wtfs-tmp-w-"))
+            .count()
+    };
+    assert_eq!(spill_count(&fx), 1, "超大 set_file_size 必须先溢写转磁盘");
+    assert_eq!(file_info(&fx, &fctx).file_size, big);
+
+    // 头部内容保留在 spill 文件中，扩张区零填充
+    let mut expected = b"head".to_vec();
+    expected.extend_from_slice(&[0u8; 12]);
+    assert_eq!(read_via(&fx, &fctx, 16), expected);
+    cleanup(&fx, fctx, 0);
+
+    assert_eq!(spill_count(&fx), 0, "溢写文件经终裁改名消费");
+    let md = std::fs::metadata(fx.upper_dir.join("big.bin")).unwrap();
+    assert_eq!(md.len(), big);
+    assert_eq!(overlay.stat("big.bin").unwrap().unwrap().size, big);
+    let data = overlay.read("big.bin").unwrap().unwrap();
+    assert_eq!(data.len() as u64, big);
+    assert_eq!(&data[..4], b"head");
+    assert!(data[4..].iter().all(|&b| b == 0));
+}
+
+/// 句柄计数与活跃时间：open/create 入账、Drop 出账，开-关归零。
+#[test]
+fn open_handle_count_tracks_open_and_close() {
+    let fx = fixture();
+    assert_eq!(fx.registry.open_handle_count(), 0);
+
+    let fctx = open(&fx, "\\wt-1\\b.txt").unwrap();
+    assert_eq!(fx.registry.open_handle_count(), 1);
+
+    let created = create_file(&fx, "\\wt-1\\counter.txt");
+    assert_eq!(fx.registry.open_handle_count(), 2);
+
+    {
+        let root = open(&fx, "\\").unwrap();
+        assert_eq!(fx.registry.open_handle_count(), 3, "挂载根句柄同样入账");
+        drop(root);
+        assert_eq!(fx.registry.open_handle_count(), 2);
+    }
+
+    drop(created);
+    assert_eq!(fx.registry.open_handle_count(), 1);
+    drop(fctx);
+    assert_eq!(fx.registry.open_handle_count(), 0);
+
+    fx.registry.touch_activity();
+    assert!(
+        fx.registry.last_activity_elapsed() < std::time::Duration::from_secs(1),
+        "touch 后活跃时长必须重新计时"
+    );
+    assert!(
+        fx.registry.config().dispatcher_threads >= 1,
+        "dispatcher 线程数必须有合理默认值"
+    );
 }

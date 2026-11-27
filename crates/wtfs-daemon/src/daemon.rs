@@ -1,4 +1,4 @@
-//! wtfsd 编排（spec §5.3/§6.1）：挂载生命周期 → 注册表 → index watcher →
+//! wtfsd 编排（spec §5.3/§6.1/§2.2）：挂载生命周期 → 注册表 → index watcher →
 //! 控制管道，统一在一个 `Daemon` 里。
 //!
 //! 生命周期：
@@ -6,21 +6,28 @@
 //! 1. [`Daemon::start`]：校验仓库 → 打开 [`VfsRegistry`]（模板/overlay 存储
 //!    就绪）→ `mount_directory(<repo>/.tower/worktrees)` → 启动 index watcher。
 //!    挂载点目录由 VFS 移除/重建（WinFSP 目录挂载语义），daemon 不预建。
-//! 2. [`Daemon::serve_until_stopped`]：控制管道阻塞服务，`Stop` 请求或外部
-//!    [`Daemon::request_stop`] 后返回。
+//! 2. [`Daemon::serve_until_stopped`]：控制管道阻塞服务，`Stop` 请求、外部
+//!    [`Daemon::request_stop`] 或空闲超时（`idle_timeout`：0 worktree 且
+//!    0 打开句柄持续超限）后返回。
 //! 3. [`Daemon::shutdown`]/drop：watcher、管道线程 join；[`MountedVolume`]
 //!    卸载并恢复空挂载点目录。
+//!
+//! 资源收敛（P1）：全实例共享单一 `Arc<CasShared>`（`git cat-file` 进程池 +
+//! HydrationCache）与 `manifest` LRU 缓存，注册任意多个 worktree 也不再泄漏
+//! 常驻子进程。启动顺序（P0）：`run_foreground` 先抢 `daemon.lock` 单实例锁、
+//! 先同步绑定控制管道，两者都成功才触碰 WinFSP 挂载点。
 //!
 //! 崩溃恢复：注册表与状态机元数据持久在 SQLite；重启后 auto_register 走
 //! reopen 路径，index watcher 对已 ready 的 worktree 幂等跳过。
 //! `Daemon` 经 `Arc` 与管道 handler 共享，全部可变状态用锁内化。
 
-use std::path::Path;
+use std::num::NonZeroUsize;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use wtfs_cas::{CatFile, HydrationCache, Manifest};
 use wtfs_core::OverlayStore;
@@ -28,20 +35,38 @@ use wtfs_vfs::{
     CasShared, MountedVolume, VfsConfig, VfsRegistry, register_cas_worktree,
 };
 
-use crate::config::DaemonConfig;
+use crate::config::{self, DaemonConfig};
 use crate::gc::{self, GcContext};
 use crate::logging;
-use crate::pipe::{self, PipeControl, PipeRequest, PipeServer};
+use crate::pipe::{self, PipeControl, PipeEnvelope, PipeRequest, PipeServer};
+use crate::run_state::{self, RunRecord};
 use crate::watcher::IndexWatcher;
+
+/// manifest 进程内缓存容量：同一 HEAD 的重复注册/恢复不再反复 fork git。
+const MANIFEST_CACHE_CAPACITY: usize = 8;
+
+/// `git cat-file` 进程池大小（每仓库常驻上限）。
+const CAT_FILE_POOL_SIZE: usize = 2;
+
+/// 停机/空闲轮询等待间隔（Condvar 超时唤醒节奏）。
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct Daemon {
     cfg: DaemonConfig,
     registry: Arc<VfsRegistry>,
+    /// 启动时探测一次并缓存（`status` 不再每次 fork git）。
+    common_git_dir: PathBuf,
+    /// 全实例共享的 CAS 后端（cat-file 进程池 + hydration 缓存）。
+    cas_shared: Arc<CasShared>,
+    /// `HEAD → Manifest` LRU（容量 [`MANIFEST_CACHE_CAPACITY`]）。
+    manifest_cache: Mutex<lru::LruCache<String, Arc<Manifest>>>,
     volume: Mutex<Option<MountedVolume>>,
     watcher_stop: Mutex<Option<Arc<AtomicBool>>>,
     watcher_join: Mutex<Option<std::thread::JoinHandle<()>>>,
     pipe: Mutex<Option<PipeControl>>,
     pipe_join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// 停机条件变量（`request_stop`/`Stop` 请求立即唤醒等待循环）。
+    idle: Arc<(Mutex<bool>, Condvar)>,
     started_at: Instant,
     stop: Arc<AtomicBool>,
 }
@@ -89,14 +114,19 @@ fn git_stdout(dir: &Path, args: &[&str]) -> anyhow::Result<String> {
 ///
 /// CAS 路由只存在内存里；unmount / 崩溃后重启若不恢复，真实 worktree
 /// 仍在 git 注册表中但虚拟路径消失，且 `worktree-add` 会因目录已存在
-/// 拒绝重建。这里按真实 worktree 的 HEAD 重建 manifest 与视图。
-fn recover_cas_views(cfg: &DaemonConfig, registry: &VfsRegistry) {
+/// 拒绝重建。这里按真实 worktree 的 HEAD 重建 manifest 与视图（全部视图
+/// 共享同一 `CasShared` 与 manifest LRU）。
+fn recover_cas_views(
+    cfg: &DaemonConfig,
+    registry: &VfsRegistry,
+    cas_shared: &Arc<CasShared>,
+    manifest_cache: &Mutex<lru::LruCache<String, Arc<Manifest>>>,
+) {
     let cas_root = cfg.store_root.join("cas-wt");
     let entries = match std::fs::read_dir(&cas_root) {
         Ok(entries) => entries,
         Err(_) => return,
     };
-    let mut shared: Option<Arc<CasShared>> = None;
     for entry in entries.flatten() {
         let real = entry.path();
         if !real.is_dir() {
@@ -119,22 +149,14 @@ fn recover_cas_views(cfg: &DaemonConfig, registry: &VfsRegistry) {
         if head.is_empty() {
             continue;
         }
-        let manifest = match Manifest::load(&cfg.repo_root, &head) {
-            Ok(manifest) => Arc::new(manifest),
+        let manifest = match cached_manifest(&cfg.repo_root, &head, manifest_cache) {
+            Ok(manifest) => manifest,
             Err(e) => {
                 tracing::warn!(worktree = %name, head = %head, error = %e, "skip CAS recovery: manifest load failed");
                 continue;
             }
         };
-        let shared = shared
-            .get_or_insert_with(|| {
-                Arc::new(CasShared {
-                    cat: Arc::new(CatFile::new(&cfg.repo_root)),
-                    cache: Arc::new(HydrationCache::open(&cfg.store_root)),
-                })
-            })
-            .clone();
-        match register_cas_worktree(registry, &name, &real, manifest, shared) {
+        match register_cas_worktree(registry, &name, &real, manifest, cas_shared.clone()) {
             Ok(cas) => {
                 cas.set_absorbing(false);
                 tracing::info!(worktree = %name, head = %head, "recovered CAS view");
@@ -144,26 +166,65 @@ fn recover_cas_views(cfg: &DaemonConfig, registry: &VfsRegistry) {
     }
 }
 
+/// manifest 进程内 LRU 查取（容量 [`MANIFEST_CACHE_CAPACITY`]）。
+fn cached_manifest(
+    repo_root: &Path,
+    head: &str,
+    manifest_cache: &Mutex<lru::LruCache<String, Arc<Manifest>>>,
+) -> anyhow::Result<Arc<Manifest>> {
+    if let Some(hit) = manifest_cache.lock().get(head) {
+        return Ok(hit.clone());
+    }
+    let manifest = Arc::new(Manifest::load(repo_root, head)?);
+    manifest_cache.lock().put(head.to_string(), manifest.clone());
+    Ok(manifest)
+}
+
 impl Daemon {
     /// 启动：挂载 + watcher（测试可用 [`Daemon::start_without_mount`] 只起
     /// watcher/管道，无需 WinFSP）。
     pub fn start(cfg: DaemonConfig) -> anyhow::Result<Arc<Self>> {
-        Self::start_inner(cfg, true)
+        Self::start_with_shared_cache(cfg, true, None)
     }
 
     /// 无 WinFSP 环境（单元/无挂载集成测试）用：只起 watcher，不挂载。
     pub fn start_without_mount(cfg: DaemonConfig) -> anyhow::Result<Arc<Self>> {
-        Self::start_inner(cfg, false)
+        Self::start_with_shared_cache(cfg, false, None)
     }
 
-    fn start_inner(cfg: DaemonConfig, mount: bool) -> anyhow::Result<Arc<Self>> {
+    /// 启动并可注入共享 [`HydrationCache`]（Hub 模式多仓库共用同一实例；
+    /// `None` 时按 `cfg.effective_cas_cache_root()` 打开本仓库生效缓存）。
+    pub fn start_with_shared_cache(
+        cfg: DaemonConfig,
+        mount: bool,
+        shared_cache: Option<Arc<HydrationCache>>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let cache = shared_cache.unwrap_or_else(|| {
+            Arc::new(HydrationCache::open_cache_dir(cfg.effective_cas_cache_root()))
+        });
+        Self::start_inner(cfg, mount, cache)
+    }
+
+    fn start_inner(
+        cfg: DaemonConfig,
+        mount: bool,
+        cache: Arc<HydrationCache>,
+    ) -> anyhow::Result<Arc<Self>> {
         if !cfg.repo_root.is_dir() {
             anyhow::bail!("repo root not found: {}", cfg.repo_root.display());
         }
         let mut vfs_cfg = VfsConfig::new(&cfg.repo_root, &cfg.store_root);
         vfs_cfg.dedupe_enabled = cfg.dedupe_enabled;
+        vfs_cfg.volume_serial = cfg.volume_serial;
+        vfs_cfg.dispatcher_threads = cfg.dispatcher_threads;
         let registry = Arc::new(VfsRegistry::open(vfs_cfg)?);
-        recover_cas_views(&cfg, registry.as_ref());
+        let cat = Arc::new(CatFile::with_pool_size(&cfg.repo_root, CAT_FILE_POOL_SIZE));
+        let cas_shared = Arc::new(CasShared { cat, cache });
+        let manifest_cache = Mutex::new(lru::LruCache::new(
+            NonZeroUsize::new(MANIFEST_CACHE_CAPACITY).expect("non-zero"),
+        ));
+        let common_git_dir = probe_common_git_dir(&cfg);
+        recover_cas_views(&cfg, registry.as_ref(), &cas_shared, &manifest_cache);
 
         let volume = if mount {
             // 挂载点父目录（.tower/）由 Tower 预建；缺则补建。挂载点目录本身
@@ -180,18 +241,21 @@ impl Daemon {
             None
         };
 
-        let common_git_dir = probe_common_git_dir(&cfg);
-        let watcher = Arc::new(IndexWatcher::new(common_git_dir, registry.clone()));
+        let watcher = Arc::new(IndexWatcher::new(common_git_dir.clone(), registry.clone()));
         let (watcher_stop, watcher_join) = watcher.spawn(cfg.poll_interval);
 
         Ok(Arc::new(Self {
             cfg,
             registry,
+            common_git_dir,
+            cas_shared,
+            manifest_cache,
             volume: Mutex::new(volume),
             watcher_stop: Mutex::new(Some(watcher_stop)),
             watcher_join: Mutex::new(Some(watcher_join)),
             pipe: Mutex::new(None),
             pipe_join: Mutex::new(None),
+            idle: Arc::new((Mutex::new(false), Condvar::new())),
             started_at: Instant::now(),
             stop: Arc::new(AtomicBool::new(false)),
         }))
@@ -200,8 +264,9 @@ impl Daemon {
     /// 阻塞服务控制管道直到停机请求；返回即进入卸载收尾。
     pub fn serve_until_stopped(self: &Arc<Self>) -> anyhow::Result<()> {
         let daemon = self.clone();
-        let handler: pipe::Handler = Arc::new(move |request| daemon.handle_request(request));
-        let (control, join) = PipeServer::spawn(self.cfg.pipe_name.clone(), handler)
+        let handler: pipe::EnvelopeHandler =
+            Arc::new(move |envelope| daemon.handle_envelope(envelope));
+        let (control, join) = PipeServer::spawn_envelope(self.cfg.pipe_name.clone(), handler)
             .map_err(|e| anyhow::anyhow!("open pipe {}: {e}", self.cfg.pipe_name))?;
         *self.pipe.lock() = Some(control);
         *self.pipe_join.lock() = Some(join);
@@ -210,9 +275,39 @@ impl Daemon {
             pipe = %self.cfg.pipe_name,
             "wtfsd serving"
         );
-        while !self.stop.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(100));
+        self.wait_for_stop()
+    }
+
+    /// 外部已绑定管道时（`run_foreground` 先绑管道后挂载的启动顺序）挂接
+    /// 控制句柄，由 [`Daemon::wait_for_stop`] 统一等待与收尾。
+    pub fn attach_pipe(&self, control: PipeControl, join: std::thread::JoinHandle<()>) {
+        *self.pipe.lock() = Some(control);
+        *self.pipe_join.lock() = Some(join);
+    }
+
+    /// 停机等待循环：`Stop` 请求 / [`Daemon::request_stop`] 经条件变量立即
+    /// 唤醒；配置了 `idle_timeout` 时 0 worktree + 0 打开句柄持续超限自动
+    /// 停机卸载（P1 空闲休眠）。返回即进入管道/卷收尾。
+    fn wait_for_stop(self: &Arc<Self>) -> anyhow::Result<()> {
+        let idle_timeout = self.cfg.idle_timeout.filter(|d| !d.is_zero());
+        let (stopped, cond) = &*self.idle;
+        let mut stopped = stopped.lock();
+        while !*stopped {
+            if let Some(timeout) = idle_timeout {
+                if self.registry.names().is_empty()
+                    && self.registry.open_handle_count() == 0
+                    && self.registry.last_activity_elapsed() >= timeout
+                {
+                    tracing::info!(
+                        idle_secs = timeout.as_secs(),
+                        "idle timeout reached; auto-stopping daemon"
+                    );
+                    break;
+                }
+            }
+            let _ = cond.wait_for(&mut stopped, STOP_POLL_INTERVAL);
         }
+        self.stop.store(true, Ordering::Relaxed);
         tracing::info!("stop requested; shutting down");
         if let Some(control) = self.pipe.lock().take() {
             control.stop();
@@ -229,6 +324,9 @@ impl Daemon {
         if let Some(control) = &*self.pipe.lock() {
             control.stop();
         }
+        let (stopped, cond) = &*self.idle;
+        *stopped.lock() = true;
+        cond.notify_all();
     }
 
     /// 停 watcher、卸载卷。幂等；drop 兜底再调一次。
@@ -246,14 +344,18 @@ impl Daemon {
     }
 
     /// profiler 启用时（`WTFS_VFS_PROFILE=1`）把累计报告 best-effort 落到
-    /// `log_dir/vfs-profile.txt` 并入日志（M13/B130100）。
+    /// `log_dir/vfs-profile-<repo_id>.txt` 并入日志（M13/B130100；多项目下
+    /// 按仓库区分文件名）。
     fn dump_profile_report(&self) {
         if !wtfs_core::profiling::enabled() {
             return;
         }
         let report = wtfs_core::profiling::report();
         tracing::info!(target: "vfs_profile", "\n{}", report);
-        let path = self.cfg.log_dir.join("vfs-profile.txt");
+        let path = self
+            .cfg
+            .log_dir
+            .join(format!("vfs-profile-{}.txt", config::repo_id(&self.cfg.repo_root)));
         match (std::fs::create_dir_all(&self.cfg.log_dir), std::fs::write(&path, &report)) {
             (Ok(()), Ok(())) => {
                 tracing::info!(target: "vfs_profile", path = %path.display(), "profile report written");
@@ -319,13 +421,28 @@ impl Daemon {
             store_root: self.cfg.store_root.to_string_lossy().into_owned(),
             pipe_name: self.cfg.pipe_name.clone(),
             dedupe_enabled: self.cfg.dedupe_enabled,
-            common_git_dir: probe_common_git_dir(&self.cfg).to_string_lossy().into_owned(),
+            common_git_dir: self.common_git_dir.to_string_lossy().into_owned(),
             worktrees,
         }
     }
 
+    /// 信封分发：`env.repo` 指向其他仓库时立即拒绝（防跨仓串台）；`None`
+    /// 表示本地默认路由（per-repo daemon 即本仓库）。
+    pub fn handle_envelope(self: &Arc<Self>, envelope: &PipeEnvelope) -> serde_json::Value {
+        if let Some(repo) = &envelope.repo {
+            if config::normalize_root(Path::new(repo)) != config::normalize_root(&self.cfg.repo_root)
+            {
+                return pipe::err_value(format!(
+                    "request targets repo {repo}, but this daemon serves {}",
+                    self.cfg.repo_root.display()
+                ));
+            }
+        }
+        self.handle_request(&envelope.request)
+    }
+
     /// 管道请求分发（CLI `wtfs status/gc/unmount` 的数据来源）。
-    fn handle_request(self: &Arc<Self>, request: &PipeRequest) -> serde_json::Value {
+    pub fn handle_request(self: &Arc<Self>, request: &PipeRequest) -> serde_json::Value {
         match request {
             PipeRequest::Status => {
                 let report = self.status();
@@ -360,6 +477,9 @@ impl Daemon {
                 if let Some(control) = &*self.pipe.lock() {
                     control.stop();
                 }
+                let (stopped, cond) = &*self.idle;
+                *stopped.lock() = true;
+                cond.notify_all();
                 pipe::ok_value(serde_json::json!({}))
             }
         }
@@ -372,21 +492,27 @@ impl Daemon {
         head: &str,
         absorbing: bool,
     ) -> serde_json::Value {
-        let repo = &self.cfg.repo_root;
-        let manifest = match Manifest::load(repo, head) {
-            Ok(m) => m,
+        // 归属校验：真实 worktree 必须位于本仓库 store_root 之下（CAS 布局
+        // `<store_root>/cas-wt/<name>`），防止跨仓库 worktree 注册进来。
+        let store_norm = config::normalize_root(&self.cfg.store_root);
+        let worktree_norm = config::normalize_root(real_worktree);
+        if worktree_norm != store_norm && !worktree_norm.starts_with(&format!("{store_norm}/")) {
+            return pipe::err_value(format!(
+                "cas worktree {} is outside this daemon's store root {}",
+                real_worktree.display(),
+                self.cfg.store_root.display()
+            ));
+        }
+        let manifest = match self.manifest_for(head) {
+            Ok(manifest) => manifest,
             Err(e) => return pipe::err_value(format!("manifest load: {e}")),
         };
-        let shared = Arc::new(CasShared {
-            cat: Arc::new(CatFile::new(repo)),
-            cache: Arc::new(HydrationCache::open(&self.cfg.store_root)),
-        });
         match register_cas_worktree(
             self.registry.as_ref(),
             name,
             real_worktree,
-            Arc::new(manifest),
-            shared,
+            manifest,
+            self.cas_shared.clone(),
         ) {
             Ok(cas) => {
                 cas.set_absorbing(absorbing);
@@ -394,6 +520,10 @@ impl Daemon {
             }
             Err(e) => pipe::err_value(format!("register cas: {e}")),
         }
+    }
+
+    fn manifest_for(&self, head: &str) -> anyhow::Result<Arc<Manifest>> {
+        cached_manifest(&self.cfg.repo_root, head, &self.manifest_cache)
     }
 
     fn handle_gc(&self, dry_run: bool, max_age_days: Option<u64>) -> serde_json::Value {
@@ -407,7 +537,7 @@ impl Daemon {
             mounted: self.is_mounted(),
             max_age,
         };
-        let gc_plan = match gc::plan(&ctx) {
+        let gc_plan = match gc::plan_with_cache(&ctx, Some(self.cas_shared.cache.as_ref())) {
             Ok(gc_plan) => gc_plan,
             Err(e) => return pipe::err_value(format!("gc plan: {e}")),
         };
@@ -420,7 +550,12 @@ impl Daemon {
                 "gc": { "dry_run": true, "summary": gc_plan.summary(), "plan": plan_value }
             }));
         }
-        match gc::apply(&ctx, &gc_plan) {
+        match gc::apply_with_cache(
+            &ctx,
+            &gc_plan,
+            Some(self.cas_shared.cache.as_ref()),
+            gc::DEFAULT_CACHE_MAX_BYTES,
+        ) {
             Ok(report) => {
                 let report_value = serde_json::to_value(&report).unwrap_or_default();
                 pipe::ok_value(serde_json::json!({
@@ -469,7 +604,12 @@ pub fn probe_common_git_dir(cfg: &DaemonConfig) -> std::path::PathBuf {
     }
 }
 
-/// wtfsd 进程主路径：start + serve；返回即已完全停机卸载。
+/// wtfsd 进程主路径：抢锁 → 绑管道 → 挂载 → serve；返回即已完全停机卸载。
+///
+/// 启动顺序（P0）：先拿 `<store_root>/daemon.lock` 单实例锁（已被占用立即
+/// 报错退出），再同步绑定控制管道（fail-fast），两者都成功才启动 WinFSP
+/// 挂载——抢不到锁或管道时绝不触碰挂载点。启动成功后写 `run/<repo-id>.json`
+/// 运行态登记，退出时清理。
 pub fn run_foreground(cfg: DaemonConfig) -> anyhow::Result<()> {
     logging::init(&cfg);
     if let Err(e) = wtfs_core::preflight_git(&cfg.repo_root) {
@@ -480,7 +620,60 @@ pub fn run_foreground(cfg: DaemonConfig) -> anyhow::Result<()> {
         tracing::error!(error = %e, "WinFSP preflight failed");
         return Err(anyhow::anyhow!("{e}"));
     }
-    let daemon = Daemon::start(cfg)?;
+
+    // 1. 单实例锁：已被占用立即退出。
+    std::fs::create_dir_all(&cfg.store_root)
+        .map_err(|e| anyhow::anyhow!("create store root {}: {e}", cfg.store_root.display()))?;
+    let lock_path = cfg.store_root.join("daemon.lock");
+    let daemon_lock = match wtfs_core::FileLock::try_acquire(&lock_path) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => anyhow::bail!(
+            "another wtfsd instance is already serving {} ({} held)",
+            cfg.repo_root.display(),
+            lock_path.display()
+        ),
+        Err(e) => anyhow::bail!("acquire {}: {e}", lock_path.display()),
+    };
+
+    // 2. 先绑控制管道（同步首绑 fail-fast）：handler 经槽位惰性指向尚未
+    //    构造的 Daemon，挂载完成前到达的请求得到 starting 错误而非挂死。
+    let daemon_slot: Arc<OnceLock<Arc<Daemon>>> = Arc::new(OnceLock::new());
+    let handler_slot = daemon_slot.clone();
+    let handler: pipe::EnvelopeHandler = Arc::new(move |envelope| match handler_slot.get() {
+        Some(daemon) => daemon.handle_envelope(envelope),
+        None => pipe::err_value("wtfsd is starting"),
+    });
+    let (control, pipe_join) = PipeServer::spawn_envelope(cfg.pipe_name.clone(), handler)
+        .map_err(|e| anyhow::anyhow!("bind pipe {}: {e}", cfg.pipe_name))?;
+
+    // 3. 管道就绪后才启动挂载；挂载失败则停管道退出，未触碰挂载点。
+    let daemon = match Daemon::start_with_shared_cache(cfg, true, None) {
+        Ok(daemon) => daemon,
+        Err(e) => {
+            control.stop();
+            let _ = pipe_join.join();
+            return Err(anyhow::anyhow!("start daemon: {e}"));
+        }
+    };
+    let _ = daemon_slot.set(daemon.clone());
+    daemon.attach_pipe(control, pipe_join);
+
+    // 4. 运行态登记（wtfs status 全局汇总的发现来源）。
+    let repo_id = config::repo_id(&daemon.config().repo_root);
+    let record = RunRecord {
+        repo_id: repo_id.clone(),
+        repo_root: daemon.config().repo_root.to_string_lossy().into_owned(),
+        mount_point: daemon.config().mount_point.to_string_lossy().into_owned(),
+        store_root: daemon.config().store_root.to_string_lossy().into_owned(),
+        pipe_name: daemon.config().pipe_name.clone(),
+        pid: std::process::id(),
+        started_unix_ms: run_state::unix_ms_now(),
+        mode: "daemon".to_string(),
+    };
+    if let Err(e) = run_state::write_run_record(&daemon.config().run_dir, &record) {
+        tracing::warn!(error = %e, "failed to write run record");
+    }
+
     let report = daemon.status();
     tracing::info!(
         pid = report.pid,
@@ -489,8 +682,10 @@ pub fn run_foreground(cfg: DaemonConfig) -> anyhow::Result<()> {
         pipe = %report.pipe_name,
         "wtfsd started"
     );
-    let result = daemon.serve_until_stopped();
+    let result = daemon.wait_for_stop();
     daemon.shutdown();
+    run_state::remove_run_record(&daemon.config().run_dir, &repo_id);
+    drop(daemon_lock);
     match result {
         Ok(()) => {
             tracing::info!("wtfsd stopped cleanly (unmounted)");

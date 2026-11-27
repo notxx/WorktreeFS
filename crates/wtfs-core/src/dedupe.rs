@@ -18,7 +18,7 @@ use crate::{DedupeDecision, Error, FileHash, Result, TemplateFile};
 /// blake3 流式哈希一块的大小。
 const CHUNK: usize = 64 * 1024;
 
-/// 单文件 dedupe 三态（写入引擎与 `dedupe` 表共用）。
+/// 单文件 dedupe 三态（写入路径的回落/留置决策；`dedupe` 表已随 M11 删除）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DedupeState {
     Lower,
@@ -27,7 +27,7 @@ pub enum DedupeState {
 }
 
 impl DedupeState {
-    /// SQLite `dedupe.state` 列的存储字符串。
+    /// 规范小写名（`lower` / `upper` / `new`；诊断与跨模块一致表述用）。
     pub fn as_str(self) -> &'static str {
         match self {
             DedupeState::Lower => "lower",
@@ -36,7 +36,7 @@ impl DedupeState {
         }
     }
 
-    /// 解析 `dedupe.state` 列；未知值返回 `None`。
+    /// 解析规范小写名（[`DedupeState::as_str`] 的逆）；未知值返回 `None`。
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s {
             "lower" => Some(DedupeState::Lower),

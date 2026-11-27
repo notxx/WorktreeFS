@@ -1,5 +1,5 @@
 //! WinFSP/Win32 值转换与小工具：FILETIME ↔ Unix ns、NTSTATUS 构造、
-//! WinFSP 路径 ↔ repo 相对路径、写访问位掩码。
+//! WinFSP 路径 ↔ repo 相对路径、创建 disposition 位。
 //!
 //! winfsp-rs 的 [`winfsp::FspError`] 只接受裸 `i32` NTSTATUS（其 `From<NTSTATUS>`
 //! 实现绑定在它自己的 windows 版本上），因此这里统一手工构造。
@@ -21,14 +21,11 @@ pub const UNIX_TO_FILETIME_TICKS: i64 = 116_444_736_000_000_000;
 /// WinFSP Create/CreateDirectory 的选项位（winfsp.h `FILE_*_FILE`）。
 pub const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
-/// `FILE_FLAG_DELETE_ON_CLOSE` 对应的 CreateOptions 位。
-pub const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
 
 /// NT 创建 disposition（fsctl.h `Req.Create.CreateOptions`：高 8 位 =
 /// disposition，低 24 位 = 选项；WinFSP 对 Open/CreateEx 原样传递该字段）。
 pub const FILE_SUPERSEDE: u32 = 0;
 pub const FILE_OPEN: u32 = 1;
-pub const FILE_CREATE: u32 = 2;
 pub const FILE_OPEN_IF: u32 = 3;
 pub const FILE_OVERWRITE: u32 = 4;
 pub const FILE_OVERWRITE_IF: u32 = 5;
@@ -46,14 +43,6 @@ pub fn is_overwrite_disposition(create_options: u32) -> bool {
         FILE_SUPERSEDE | FILE_OVERWRITE | FILE_OVERWRITE_IF
     )
 }
-
-/// 写访问位（`FILE_ACCESS_RIGHTS`/`GENERIC_*`）：open 回调判断"写意图"用。
-pub const WRITE_ACCESS_MASK: u32 = 0x4000_0000 // GENERIC_WRITE
-    | 0x1000_0000 // GENERIC_ALL
-    | 0x0000_0002 // FILE_WRITE_DATA
-    | 0x0000_0004 // FILE_APPEND_DATA
-    | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
-    | 0x0001_0000; // DELETE
 
 /// 目录通知过滤器：名字/内容/大小/属性变化（winfsp.h `FILE_NOTIFY_CHANGE_*`）。
 pub const NOTIFY_FILTER: u32 = 0x0000_0001 // FILE_NOTIFY_CHANGE_FILE_NAME
@@ -117,11 +106,10 @@ pub fn err_not_same_device() -> FspError {
     nt_err(STATUS_NOT_SAME_DEVICE)
 }
 
-/// Unix 纳秒 → FILETIME（100ns tick）。
+/// Unix 纳秒 → FILETIME（100ns tick，1601-01-01 起算）；早于 1601 时按 0 截断。
 pub fn filetime_from_unix_ns(ns: i64) -> u64 {
-    // 负值（1970 前）按 0 截断；本项目时间戳均为正。
-    let ticks = ns / 100 + UNIX_TO_FILETIME_TICKS;
-    u64::from_le_bytes(ticks.to_le_bytes()).max(0)
+    let ticks = i128::from(ns) / 100 + i128::from(UNIX_TO_FILETIME_TICKS);
+    u64::try_from(ticks).unwrap_or(0)
 }
 
 /// 把核心层的错误映射为 WinFSP 错误。
@@ -188,6 +176,19 @@ mod tests {
         assert_eq!(
             ft,
             9_466_848_000_000_000u64 + UNIX_TO_FILETIME_TICKS as u64
+        );
+    }
+
+    #[test]
+    fn filetime_clamps_negative_timestamps_to_zero() {
+        // 1970 前的负 Unix 纳秒应映射到 1601~1970 之间的正 FILETIME，不得回绕为 u64::MAX。
+        assert_eq!(filetime_from_unix_ns(0), UNIX_TO_FILETIME_TICKS as u64);
+        assert_eq!(filetime_from_unix_ns(-1), UNIX_TO_FILETIME_TICKS as u64);
+        let min_ft = filetime_from_unix_ns(i64::MIN);
+        assert!(min_ft > 0 && min_ft < UNIX_TO_FILETIME_TICKS as u64);
+        assert_eq!(
+            min_ft,
+            (i128::from(i64::MIN) / 100 + i128::from(UNIX_TO_FILETIME_TICKS)) as u64
         );
     }
 

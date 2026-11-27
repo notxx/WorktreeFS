@@ -8,14 +8,15 @@
 //!   B1 行为与测试不回退：M9 零 fsync / M10 零字节 delete-on-close /
 //!   M12 标记日志的状态机逐字保留。
 //! * [`ViewBackend::Cas`]：C 的 CAS 视图（wtfs-cas）。[`CasBackend`] 把
-//!   `&mut self` 写方法收进 per-view `Mutex`（WinFSP 回调并发 `&self` 进
-//!   入），stat/枚举/读走同一把锁（`parking_lot` 快速路径）。
+//!   `&mut self` 写方法收进 per-view `RwLock` 写锁；stat/枚举/解析只取
+//!   读锁，与大文件首次 hydrate（读路径）互不阻塞——读路径在释放读锁后
+//!   才调 [`HydrationCache::ensure`] 灌缓存。
 //!
 //! 后端差异映射：
 //!
 //! | 语义 | B1 Overlay | C CasView |
 //! | ---- | ---------- | --------- |
-//! | initializing 暂存流 | checkout 期 staged 写 | 无（注册即 ready，恒走就地写） |
+//! | initializing 暂存流 | checkout 期 staged 写 | absorbing 窗口内同款 |
 //! | lower 命中 | 模板树物理文件 | manifest（读时 hydrate） |
 //! | 写终裁 dedupe | blake3 对模板 hash | git blob sha1 对 manifest oid |
 //! | 目录 rename | lower 有内容 EXDEV | manifest 有内容 EXDEV（同语义） |
@@ -28,12 +29,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use wtfs_cas::{CasView, CasViewConfig, CacheStatsSnapshot, CatFile, HydrationCache, Manifest, StagedSource as CasStagedSource};
 use wtfs_core::{
     DedupeState, EntryKind, FileHash, Overlay, OverlayDirEntry, OverlayStore, Stat, TemplateFile,
 };
+
+/// 吸收窗口滞留上限：超过后 [`CasBackend::absorbing`] 自动过期清零，
+/// 防止 CLI 异常退出导致视图永久卡在 initializing（暂存写）语义。
+const ABSORBING_WINDOW_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// CAS 视图共享句柄：per-挂载的 cat-file 常驻进程与 hydration 缓存
 /// （`<store_root>/cas-cache` 按 oid 全局分片——同 blob 跨 worktree 只存
@@ -48,9 +54,9 @@ pub struct CasShared {
 /// C 后端：一个 CAS worktree 的视图句柄。
 #[derive(Clone)]
 pub struct CasBackend {
-    /// `&mut self` 写方法（whiteout 镜像/标记日志单写者）收进锁；WinFSP
-    /// 回调并发 `&self` 进入。
-    view: Arc<Mutex<CasView>>,
+    /// `&mut self` 写方法（whiteout 镜像/标记日志单写者）收进写锁；WinFSP
+    /// 回调并发 `&self` 进入。只读查询取读锁，与写互斥但彼此并行。
+    view: Arc<RwLock<CasView>>,
     volume_serial: u32,
     epoch_ns: i64,
     /// 真实 worktree 目录（`.git` 指针所在；refresh 解析 HEAD 的基准）。
@@ -62,6 +68,8 @@ pub struct CasBackend {
     /// 零 fsync），而不是 copy-up 就地写。由调用方在 `git worktree add`
     /// 的 checkout 前后置位/清除。
     absorbing: Arc<AtomicBool>,
+    /// 吸收窗口起点（滞留看门狗基准）：超 [`ABSORBING_WINDOW_MAX`] 自动过期。
+    absorbing_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl CasBackend {
@@ -80,12 +88,13 @@ impl CasBackend {
             shared.cache.clone(),
         )?;
         Ok(Self {
-            view: Arc::new(Mutex::new(view)),
+            view: Arc::new(RwLock::new(view)),
             volume_serial: config.volume_serial,
             epoch_ns: config.fixed_stat_epoch_ns,
             worktree: worktree.into(),
             shared,
             absorbing: Arc::new(AtomicBool::new(false)),
+            absorbing_since: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -93,20 +102,44 @@ impl CasBackend {
     /// 按 manifest oid 比对：一致丢弃（零 upper/零 fsync），不一致落 upper。
     pub fn set_absorbing(&self, value: bool) {
         self.absorbing.store(value, Ordering::Relaxed);
+        let mut since = self.absorbing_since.lock();
+        *since = if value { Some(Instant::now()) } else { None };
     }
 
     pub fn absorbing(&self) -> bool {
-        self.absorbing.load(Ordering::Relaxed)
+        if !self.absorbing.load(Ordering::Relaxed) {
+            return false;
+        }
+        // 滞留看门狗：调用方异常退出后窗口可能永不关闭，超时自动过期，
+        // 视图不得永久卡在暂存写语义。
+        !self.expire_absorbing_if_older_than(ABSORBING_WINDOW_MAX)
+    }
+
+    /// 吸收窗口滞留超过 `max_duration` 时清零复位；返回是否发生过期。
+    pub fn expire_absorbing_if_older_than(&self, max_duration: std::time::Duration) -> bool {
+        let mut since = self.absorbing_since.lock();
+        match *since {
+            Some(start) if start.elapsed() >= max_duration => {
+                tracing::warn!(
+                    elapsed_secs = start.elapsed().as_secs(),
+                    "absorbing window exceeded the staleness limit; auto-expiring"
+                );
+                *since = None;
+                self.absorbing.store(false, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// upper 变更后失效负存在缓存（M14 口径）。
     pub fn invalidate_upper(&self) {
-        self.view.lock().invalidate_upper();
+        self.view.write().invalidate_upper();
     }
 
     /// upper 直接变更后修正三态索引（VFS create/truncate 等路径）。
     pub fn note_upper_mutation(&self, rel: &str) {
-        self.view.lock().note_upper_mutation(rel);
+        self.view.write().note_upper_mutation(rel);
     }
 
     pub fn volume_serial(&self) -> u32 {
@@ -134,22 +167,55 @@ impl CasBackend {
 
     /// manifest 当前对应 commit。
     pub fn manifest_commit(&self) -> String {
-        self.view.lock().manifest().commit().to_string()
+        self.view.read().manifest().commit().to_string()
     }
 
     /// HEAD 前进后刷新 manifest（[`CasView::refresh_head`]）；返回是否
     /// 重载。B1 无此语义（模板刷新归 daemon）。
     pub fn refresh_head(&self) -> wtfs_cas::Result<bool> {
-        self.view.lock().refresh_head(&self.worktree)
+        self.view.write().refresh_head(&self.worktree)
     }
 
     /// 存活 whiteout 数（测试断言用）。
     pub fn whites_len(&self) -> usize {
-        self.view.lock().whites().len()
+        self.view.read().whites().len()
     }
 
-    fn view(&self) -> &Mutex<CasView> {
-        &self.view
+    /// 可读文件的本地物理路径：upper 命中直接返回；manifest 命中在读锁内
+    /// 仅取出 `(oid, size)`，[`HydrationCache::ensure`]（可能首次灌入大
+    /// 文件）在**锁外**执行——同 worktree 的并发 stat/readdir 不被阻塞。
+    pub fn source_path(&self, rel: &str) -> wtfs_core::Result<Option<PathBuf>> {
+        let hydration = {
+            let view = self.view.read();
+            match view.resolve(rel).map_err(map_cas_error)? {
+                wtfs_cas::CasResolution::Upper { path } => return Ok(Some(path)),
+                wtfs_cas::CasResolution::CasFile => {
+                    let manifest = view.manifest();
+                    let canonical = manifest
+                        .canonical_path(rel)
+                        .ok_or_else(|| wtfs_core::Error::NotFound(rel.to_string()))?;
+                    let f = manifest
+                        .file(&canonical)
+                        .expect("canonical_path confirmed manifest hit");
+                    Some((f.oid.clone(), f.size))
+                }
+                wtfs_cas::CasResolution::Directory { .. } => {
+                    return Err(map_cas_error(wtfs_cas::Error::Cas(format!(
+                        "{rel:?} is a directory"
+                    ))));
+                }
+                _ => None,
+            }
+        };
+        match hydration {
+            Some((oid, size)) => self
+                .shared
+                .cache
+                .ensure(&self.shared.cat, &oid, size)
+                .map(Some)
+                .map_err(map_cas_error),
+            None => Ok(None),
+        }
     }
 }
 
@@ -252,8 +318,8 @@ impl ViewBackend {
         match self {
             ViewBackend::Overlay(o) => o.stat(rel),
             ViewBackend::Cas(c) => c
-                .view()
-                .lock()
+                .view
+                .read()
                 .stat(rel)
                 .map(|s| s.map(cas_stat))
                 .map_err(map_cas_error),
@@ -270,7 +336,7 @@ impl ViewBackend {
                 wtfs_core::Resolution::Lower { .. } => ViewResolution::Lower,
                 wtfs_core::Resolution::Directory { .. } => ViewResolution::Directory,
             }),
-            ViewBackend::Cas(c) => Ok(match c.view().lock().resolve(rel).map_err(map_cas_error)? {
+            ViewBackend::Cas(c) => Ok(match c.view.read().resolve(rel).map_err(map_cas_error)? {
                 wtfs_cas::CasResolution::NotFound => ViewResolution::NotFound,
                 wtfs_cas::CasResolution::Whiteout => ViewResolution::Whiteout,
                 wtfs_cas::CasResolution::Upper { path } => ViewResolution::Upper { path },
@@ -285,8 +351,8 @@ impl ViewBackend {
         match self {
             ViewBackend::Overlay(o) => o.list(dir_rel),
             ViewBackend::Cas(c) => Ok(c
-                .view()
-                .lock()
+                .view
+                .read()
                 .list(dir_rel)
                 .map_err(map_cas_error)?
                 .into_iter()
@@ -304,8 +370,8 @@ impl ViewBackend {
         match self {
             ViewBackend::Overlay(o) => o.list_stat(dir_rel),
             ViewBackend::Cas(c) => c
-                .view()
-                .lock()
+                .view
+                .read()
                 .list_stat(dir_rel)
                 .map_err(map_cas_error)
                 .map(|v| v.into_iter().map(|(name, st)| (name, cas_stat(st))).collect()),
@@ -317,11 +383,8 @@ impl ViewBackend {
     pub fn source_path(&self, rel: &str) -> wtfs_core::Result<Option<PathBuf>> {
         match self {
             ViewBackend::Overlay(o) => o.source_path(rel),
-            ViewBackend::Cas(c) => c
-                .view()
-                .lock()
-                .source_path(rel)
-                .map_err(map_cas_error),
+            // C：读锁内解析，hydrate（可能灌大文件）在锁外执行。
+            ViewBackend::Cas(c) => c.source_path(rel),
         }
     }
 
@@ -339,7 +402,7 @@ impl ViewBackend {
     pub fn copy_up(&self, rel: &str) -> wtfs_core::Result<Option<PathBuf>> {
         match self {
             ViewBackend::Overlay(o) => o.copy_up(rel),
-            ViewBackend::Cas(c) => c.view().lock().copy_up(rel).map_err(map_cas_error),
+            ViewBackend::Cas(c) => c.view.write().copy_up(rel).map_err(map_cas_error),
         }
     }
 
@@ -398,7 +461,7 @@ impl ViewBackend {
                     ViewStaged::Memory(mem) => CasStagedSource::Memory(mem),
                     ViewStaged::Spill(path) => CasStagedSource::Spill(path),
                 };
-                let out = c.view().lock().finish_staged(rel, size, source).map_err(map_cas_error)?;
+                let out = c.view.write().finish_staged(rel, size, source).map_err(map_cas_error)?;
                 Ok(ViewWriteOutcome {
                     state: view_state_from_cas(out.state),
                     bytes: out.bytes,
@@ -424,8 +487,8 @@ impl ViewBackend {
             }
             ViewBackend::Cas(c) => {
                 let out = c
-                    .view()
-                    .lock()
+                    .view
+                    .write()
                     .write_from(rel, reader)
                     .map_err(map_cas_error)?;
                 Ok(ViewWriteOutcome {
@@ -441,8 +504,8 @@ impl ViewBackend {
         match self {
             ViewBackend::Overlay(o) => o.prepare_created_file(rel),
             ViewBackend::Cas(c) => c
-                .view()
-                .lock()
+                .view
+                .write()
                 .prepare_created_file(rel)
                 .map_err(map_cas_error),
         }
@@ -452,7 +515,7 @@ impl ViewBackend {
     pub fn remove(&self, rel: &str) -> wtfs_core::Result<bool> {
         match self {
             ViewBackend::Overlay(o) => o.remove(rel),
-            ViewBackend::Cas(c) => c.view().lock().remove(rel).map_err(map_cas_error),
+            ViewBackend::Cas(c) => c.view.write().remove(rel).map_err(map_cas_error),
         }
     }
 
@@ -460,7 +523,7 @@ impl ViewBackend {
     pub fn rename(&self, from: &str, to: &str) -> wtfs_core::Result<()> {
         match self {
             ViewBackend::Overlay(o) => o.rename(from, to),
-            ViewBackend::Cas(c) => c.view().lock().rename(from, to).map_err(map_cas_error),
+            ViewBackend::Cas(c) => c.view.write().rename(from, to).map_err(map_cas_error),
         }
     }
 
@@ -507,7 +570,7 @@ impl ViewBackend {
                     size: t.size,
                     hash: Some(t.hash),
                 }),
-            ViewBackend::Cas(c) => c.view().lock().manifest().file(rel).map(|f| ViewLowerEntry {
+            ViewBackend::Cas(c) => c.view.read().manifest().file(rel).map(|f| ViewLowerEntry {
                 mode: f.mode,
                 size: f.size,
                 // blake3 与 git blob sha1 不可比；C 无暂存流（不可达路径）。
@@ -536,17 +599,19 @@ impl ViewBackend {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_nanos() as i64)
                     .unwrap_or(0);
-                let (mode, mtime) = {
-                    let view = c.view().lock();
-                    match view.manifest().file(rel) {
+                // 单次读锁完成 manifest 投影 + file_id（旧实现两次加锁）。
+                let (mode, mtime, ino) = {
+                    let view = c.view.read();
+                    let (mode, mtime) = match view.manifest().file(rel) {
                         Some(f) if size == f.size => {
                             (f.mode, wtfs_core::FIXED_STAT_EPOCH_UNIX_NS)
                         }
                         Some(f) => (f.mode, now),
                         None => (0o100644, now),
-                    }
+                    };
+                    let ino = view.file_id(rel).map_err(map_cas_error)?;
+                    (mode, mtime, ino)
                 };
-                let ino = c.view().lock().file_id(rel).map_err(map_cas_error)?;
                 return Ok(Stat {
                     dev: u64::from(c.volume_serial()),
                     ino,

@@ -10,15 +10,18 @@
 //! 4. `git update-index --refresh` 后把 worktree index 快照到 `<commit>/index`；
 //! 5. `git ls-files --stage -z` 取 mode/路径清单，逐文件流式 blake3；
 //!    保留名/大小写冲突/非 UTF-8 路径在此时拒绝（spec §11.2）；
-//! 6. 删除模板 `.git` 文件并 `git worktree prune`（模板不再跑 Git）；
+//! 6. 删除模板 `.git` 文件并精确删除主仓库中该模板的 worktree 管理目录
+//!    （不做全局 `worktree prune`，防止误删用户离线盘上的 linked worktree）；
 //! 7. 单事务写入 `template_files` 并把模板置 `state='ready'`（原子切换）。
 //!
-//! 任一步失败：模板行置 `failed`、清理半成品目录；模板缺失时调用方
+//! 构建期间持有进程内 `build_lock` 与跨进程 `<store_root>/template-build.lock`
+//! 双重互斥；任一步失败：模板行置 `failed`、清理半成品目录；模板缺失时调用方
 //! 全部写 upper（全量 copy），正确性不受影响。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -26,6 +29,9 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use crate::db::{db_err, now_ms};
 use crate::gitx;
 use crate::{Db, Error, Result, Template, TemplateFile, TemplateId, TemplateState, TemplateStore, validate_relative_path};
+
+/// 跨进程模板构建锁的等待上限（另一进程的正常构建可长达数十秒）。
+const TEMPLATE_BUILD_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 模板注册表：SQLite + 模板树/快照落盘。`store_root` 即 spec §8.1 的
 /// `<repo-id>/` 目录（模板位于 `<store_root>/templates/<commit>/`）。
@@ -209,9 +215,17 @@ impl SqliteTemplateStore {
         if let Some(parent) = tree.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        // 建前精确清理（崩溃自愈）：上次构建可能残留同名 worktree 注册、
+        // 半成品目录与 `<common_git_dir>/worktrees/<name>` 管理目录。
+        // 绝不做全局 `worktree prune`——那会误删用户离线盘上的 linked worktree。
         if tree.exists() {
-            std::fs::remove_dir_all(tree)?;
+            let _ = gitx::run_git(
+                repo,
+                &["worktree", "remove", "--force", &gitx::git_path(tree)],
+            );
+            let _ = std::fs::remove_dir_all(tree);
         }
+        let _ = std::fs::remove_dir_all(worktree_admin_dir(repo, tree));
         gitx::require_ok(
             &gitx::run_git(
                 repo,
@@ -237,12 +251,13 @@ impl SqliteTemplateStore {
 
         let entries = self.scan_files(tree)?;
 
-        // 模板脱离 git：删 `.git` 文件并清理主仓库里的 worktree 元数据。
+        // 模板脱离 git：先删 `.git` 指针文件，再精确删除该模板在主仓库的
+        // worktree 管理目录（覆盖旧全局 prune 的作用，但不触碰其他 worktree）。
         let dot_git = tree.join(".git");
         if dot_git.is_file() {
             std::fs::remove_file(&dot_git)?;
         }
-        gitx::require_ok(&gitx::run_git(repo, &["worktree", "prune"])?, "git worktree prune")?;
+        std::fs::remove_dir_all(&gitdir)?;
         Ok(entries)
     }
 
@@ -374,6 +389,19 @@ fn dedupe_file(full: &Path, path: &str) -> Result<(crate::FileHash, u64)> {
     })
 }
 
+/// 模板 worktree 在主仓库 `<common_git_dir>/worktrees/` 下的管理目录。
+/// git 取 worktree 路径 basename 作管理目录名；模板树固定为
+/// `.../templates/<commit>/tree`，即 `<common_git_dir>/worktrees/tree`。
+fn worktree_admin_dir(repo: &Path, tree: &Path) -> PathBuf {
+    let name = tree
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "tree".into());
+    gitx::git_common_dir(repo)
+        .map(|common| common.join("worktrees").join(&name))
+        .unwrap_or_else(|_| repo.join(".git").join("worktrees").join(&name))
+}
+
 fn parse_state(s: &str) -> TemplateState {
     match s {
         "ready" => TemplateState::Ready,
@@ -400,15 +428,10 @@ fn template_from_row(
     }
 }
 
-/// 路径规范化（大小写敏感，仅统一分隔符/去尾斜杠/盘符小写），作为 `repos.root` 键。
+/// 路径规范化（`repos.root` 键）：委托 [`crate::normalize_root_path`]——
+/// canonicalize + 分隔符统一 + 去尾斜杠 + ASCII 小写折叠。
 pub(crate) fn normalize_root(p: &Path) -> String {
-    let s = p.to_string_lossy().replace('\\', "/");
-    let s = s.trim_end_matches('/');
-    let mut owned = s.to_string();
-    if owned.len() >= 2 && owned.as_bytes()[1] == b':' {
-        owned[..1].make_ascii_lowercase();
-    }
-    owned
+    crate::normalize_root_path(p)
 }
 
 /// `template_files.hash` 列（hex 字符串）→ [`crate::FileHash`]，供 rusqlite 行闭包使用。
@@ -473,6 +496,12 @@ impl TemplateStore for SqliteTemplateStore {
         }
         let commit = gitx::rev_parse_commit(&repo, &spec.base_ref)?;
         let _guard = self.build_lock.lock();
+        // 跨进程互斥：另一进程（另一 daemon/CLI）可能同时构建同一仓库模板。
+        let _file_lock = crate::FileLock::acquire_timeout(
+            &self.store_root.join("template-build.lock"),
+            TEMPLATE_BUILD_LOCK_TIMEOUT,
+        )
+        .map_err(|e| Error::Template(format!("acquire template-build.lock: {e}")))?;
         if let Some(existing) = self.lookup_ready(&repo, &commit)? {
             return Ok(existing);
         }
@@ -731,6 +760,98 @@ mod tests {
         assert_eq!(store.files(t2.id).unwrap().len(), 4);
         assert!(t2.tree_path.join("README.md").is_file());
         assert_eq!(store.resolve(&spec).unwrap().unwrap().id, t2.id);
+    }
+
+    #[test]
+    fn template_rebuild_does_not_prune_user_worktrees() {
+        // 回归：模板构建/重建绝不做全局 `worktree prune`——用户自己的
+        // linked worktree（模拟离线盘）必须原样存活。
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let store = SqliteTemplateStore::open(dir.path().join("store")).unwrap();
+        let spec = crate::TemplateSpec::new(&repo, "master");
+        store.create_or_update(&spec).unwrap();
+
+        let user_wt = dir.path().join("user-wt");
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &user_wt.to_string_lossy().replace('\\', "/"),
+                "HEAD",
+            ],
+        );
+        assert!(user_wt.join(".git").exists());
+
+        // 外部删除模板树触发重建。
+        std::fs::remove_dir_all(dir.path().join("store").join("templates")).unwrap();
+        let t2 = store.create_or_update(&spec).unwrap();
+        assert_eq!(t2.state, TemplateState::Ready);
+
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&out.stdout);
+        assert!(list.contains("user-wt"), "user worktree must survive: {list}");
+        assert!(
+            !list.contains("templates"),
+            "template tree must be unregistered: {list}"
+        );
+    }
+
+    #[test]
+    fn template_recovers_from_crashed_build_leftovers() {
+        // 模拟上次构建崩溃残留：tree 目录已存在（半成品）且 git 仍注册着
+        // 同名 worktree——重建必须先精确清理，`worktree add` 才能成功。
+        let dir = TempDir::new().unwrap();
+        let repo = init_repo(dir.path());
+        let store = SqliteTemplateStore::open(dir.path().join("store")).unwrap();
+        let commit = head_commit(&repo);
+        let tree = dir
+            .path()
+            .join("store")
+            .join("templates")
+            .join(&commit)
+            .join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        run_git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &tree.to_string_lossy().replace('\\', "/"),
+                "HEAD",
+            ],
+        );
+        std::fs::write(tree.join("leftover.txt"), b"stale").unwrap();
+
+        let t = store
+            .create_or_update(&crate::TemplateSpec::new(&repo, "master"))
+            .unwrap();
+        assert_eq!(t.state, TemplateState::Ready);
+        assert!(
+            !t.tree_path.join("leftover.txt").exists(),
+            "半成品必须被清理重建"
+        );
+        assert_eq!(store.files(t.id).unwrap().len(), 4);
+
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let list = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !list.contains("templates"),
+            "template admin entry must be removed: {list}"
+        );
     }
 
     #[test]

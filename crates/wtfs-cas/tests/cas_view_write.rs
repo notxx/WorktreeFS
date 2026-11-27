@@ -298,6 +298,46 @@ fn rename_directory_with_lower_content_is_exdev() {
     assert!(!fx.upper_root.join("upper-only").exists());
 }
 
+/// H1 回归：upper-only 文件的仅大小写改名——NTFS 下目标是源文件自身，
+/// 不得先删目标（会删掉源），两步改名后文件不丢失且内容可读。
+#[test]
+fn rename_case_only_upper_file_preserves_content() {
+    let mut fx = fixture();
+    fx.view.write("note.txt", b"case rename me\n").unwrap();
+
+    fx.view.rename("note.txt", "NOTE.txt").unwrap();
+    let names = |dir: &std::path::Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect()
+    };
+    let root = names(&fx.upper_root);
+    assert!(!root.iter().any(|n| n == "note.txt"), "旧大小写名已消失");
+    assert!(root.iter().any(|n| n == "NOTE.txt"), "新大小写名落盘");
+    assert_eq!(
+        fx.view.read("NOTE.txt").unwrap().unwrap(),
+        b"case rename me\n",
+        "仅大小写改名后文件未丢失且内容可读"
+    );
+    let st = fx.view.stat("NOTE.txt").unwrap().expect("改名后必须可 stat");
+    assert_eq!(st.size, 15);
+    assert!(
+        !fx.view.whites().contains("note.txt") && !fx.view.whites().contains("NOTE.txt"),
+        "upper-only 改名零标记"
+    );
+
+    // 三态索引已切到新键：后续写读走 upper 同一路径。
+    fx.view.write("NOTE.txt", b"edited\n").unwrap();
+    assert_eq!(fx.view.read("NOTE.txt").unwrap().unwrap(), b"edited\n");
+
+    // 反向仅大小写改名同样安全。
+    fx.view.rename("NOTE.txt", "note.txt").unwrap();
+    assert!(names(&fx.upper_root).iter().any(|n| n == "note.txt"));
+    assert!(!names(&fx.upper_root).iter().any(|n| n == "NOTE.txt"));
+    assert_eq!(fx.view.read("note.txt").unwrap().unwrap(), b"edited\n");
+}
+
 #[test]
 fn delete_tracked_file_whiteout_survives_reopen_and_refresh_prunes() {
     let mut fx = fixture();

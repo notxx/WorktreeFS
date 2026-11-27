@@ -7,6 +7,9 @@
 //! * 存储契约：[`TemplateStore`] 与 [`OverlayStore`]，由 wtfs-vfs（读路径、dedupe）
 //!   与 wtfs-daemon（模板管理、注册表、gc）共同使用。
 //! * 路径校验：[`validate_relative_path`]（Windows 保留名/保留尾字符，spec §11.2）。
+//! * 多项目键派生：[`normalize_root_path`]（仓库根权威规范化）与
+//!   [`volume_serial_for_id`](volume_serial_for_id)（repo_id → 虚拟卷序列号）；
+//!   受控 git 子进程与跨进程锁见 [`process`]。
 //! * M2 实现：[`Db`](db::Db)（schema/迁移）、[`SqliteTemplateStore`](template_store::SqliteTemplateStore)
 //!   （checkout + index 快照 + blake3 清单）、[`SqliteOverlayStore`](overlay_store::SqliteOverlayStore)
 //!   （worktrees 注册表；M12/B120100 起 whiteouts/renames 两张表也已删除，
@@ -52,7 +55,10 @@ pub use overlay::{
 };
 pub use overlay_markers::{MarkerState, MarkerStore, marker_root_for_upper};
 pub use overlay_store::{SqliteOverlayStore, WorktreeRegistration};
-pub use process::{GitPreflightError, hidden_command, preflight_git};
+pub use process::{
+    DEFAULT_GIT_TIMEOUT, FileLock, GitPreflightError, git_command, hidden_command, preflight_git,
+    run_command_with_timeout,
+};
 pub use template_store::SqliteTemplateStore;
 pub use tower_state::{
     TowerMissionEntry, TowerStateFile, read_state_file, template_spec_for_worktree,
@@ -65,6 +71,43 @@ pub const FIXED_STAT_EPOCH_UNIX_NS: i64 = 946_684_800_000_000_000;
 
 /// M0 虚拟卷序列号默认值（ASCII "WTFS"）。真实卷号分配在后续里程碑由 daemon 决定。
 pub const DEFAULT_VOLUME_SERIAL: u32 = 0x5754_4653;
+
+/// 仓库根的权威规范化键（`repos.root` / repo_id / 管道名派生的统一形态）。
+///
+/// 磁盘存在的路径先 `fs::canonicalize`（解析符号链接、修正大小写）并剥离
+/// `\\?\UNC\`（转为 `//`）或 `\\?\` 前缀；随后统一 `\` 为 `/`、去尾随 `/`
+/// （盘符根如 `c:/` 规范为 `c:`），最后 ASCII 小写折叠。保证 `C:\Repo`、
+/// `c:\repo\` 与指向同一目录的链接得到同一结果——多项目 per-repo 派生
+/// 不因路径写法漂移而串台。
+pub fn normalize_root_path(p: &std::path::Path) -> String {
+    let mut s = std::fs::canonicalize(p)
+        .map(|c| c.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+    if let Some(rest) = s.strip_prefix("\\\\?\\UNC\\") {
+        s = format!("//{rest}");
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    s = s.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+/// 从 `repo_id` 派生稳定的虚拟卷序列号（多项目 per-repo 卷标识）：
+/// repo_id 字节的 blake3 前 4 字节按大端取 u32；命中 0 时回退
+/// [`DEFAULT_VOLUME_SERIAL`]（0 是保留值，会被调用方当作“未设置”）。
+pub fn volume_serial_for_id(repo_id: &str) -> u32 {
+    let digest = blake3::hash(repo_id.as_bytes());
+    let bytes = digest.as_bytes();
+    let serial = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if serial == 0 {
+        DEFAULT_VOLUME_SERIAL
+    } else {
+        serial
+    }
+}
 
 /// blake3 哈希宽度；[`FileHash`] 的固定长度。
 pub const FILE_HASH_LEN: usize = 32;
@@ -514,6 +557,50 @@ fn is_reserved_name(base: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn normalize_root_path_unifies_case_and_separators() {
+        assert_eq!(normalize_root_path(Path::new("C:\\a\\b\\")), "c:/a/b");
+        assert_eq!(normalize_root_path(Path::new("C:\\Repo")), "c:/repo");
+        assert_eq!(normalize_root_path(Path::new("c:\\repo")), "c:/repo");
+        assert_eq!(normalize_root_path(Path::new("d:/x")), "d:/x");
+        // 盘符根：尾随分隔符去除后收敛为 `c:`。
+        assert_eq!(normalize_root_path(Path::new("C:\\")), "c:");
+    }
+
+    #[test]
+    fn normalize_root_path_strips_verbatim_prefix_on_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let norm = normalize_root_path(dir.path());
+        assert!(!norm.contains("\\\\?\\"), "verbatim 前缀必须剥离: {norm}");
+        assert!(!norm.contains('\\'), "分隔符必须统一为 /: {norm}");
+        assert_eq!(
+            norm,
+            dir.path()
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        );
+        // 大小写写法不同指向同一目录 → 同一键。
+        let upper = PathBuf::from(dir.path().to_string_lossy().to_ascii_uppercase());
+        assert_eq!(normalize_root_path(&upper), norm);
+    }
+
+    #[test]
+    fn volume_serial_for_id_is_stable_blake3_prefix() {
+        let digest = blake3::hash(b"repo-a");
+        let expected = u32::from_be_bytes([
+            digest.as_bytes()[0],
+            digest.as_bytes()[1],
+            digest.as_bytes()[2],
+            digest.as_bytes()[3],
+        ]);
+        assert_ne!(expected, 0);
+        assert_eq!(volume_serial_for_id("repo-a"), expected);
+        assert_eq!(volume_serial_for_id("repo-a"), volume_serial_for_id("repo-a"));
+        assert_ne!(volume_serial_for_id("repo-a"), volume_serial_for_id("repo-b"));
+    }
 
     #[test]
     fn file_hash_roundtrip_and_determinism() {

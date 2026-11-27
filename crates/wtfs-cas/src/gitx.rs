@@ -3,11 +3,21 @@
 //! 封装 `git -C <repo>` 子进程调用：manifest 装载（`ls-tree -r -l -z`）、
 //! 索引种子（`read-tree` / `ls-files -z` → `update-index --stdin`）、
 //! cat-file 常驻进程的拉起参数校验。stdout 保留原始字节（`-z` 输出含 NUL）。
+//!
+//! 所有调用统一走 [`wtfs_core::git_command`]（剥离继承的 `GIT_*` 环境
+//! 变量、禁交互提示、Windows 不闪窗）并带超时护栏：普通调用经
+//! [`wtfs_core::run_command_with_timeout`]，带 stdin 的调用由本模块自行
+//! 并发排空管道 + 限时回收，大仓库输出/输入超 OS 管道缓冲不再死锁。
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::{Error, Result};
+
+/// try_wait 轮询间隔（带 stdin 调用的超时检测粒度）。
+const GIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 一次 git 调用的结果；`stdout` 保留原始字节（`-z` 输出按 NUL 切分）。
 pub(crate) struct GitOutput {
@@ -26,14 +36,13 @@ impl GitOutput {
     }
 }
 
-/// `git -C <repo> <args>`；git 不在 PATH 时报 [`Error::Git`]。
+/// `git -C <repo> <args>`；git 不在 PATH 或超时（`DEFAULT_GIT_TIMEOUT`）
+/// 时报 [`Error::Git`]。
 pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
-    let output = wtfs_core::hidden_command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|e| Error::Git(format!("spawn git failed: {e}")))?;
+    let mut cmd = wtfs_core::git_command();
+    cmd.arg("-C").arg(repo).args(args);
+    let output = wtfs_core::run_command_with_timeout(&mut cmd, wtfs_core::DEFAULT_GIT_TIMEOUT)
+        .map_err(|e| Error::Git(format!("git {:?} failed: {e}", args.first().unwrap_or(&""))))?;
     Ok(GitOutput {
         status: output.status.code(),
         stdout: output.stdout,
@@ -41,10 +50,14 @@ pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
     })
 }
 
-/// `git -C <repo> <args>`，把 `input` 灌入 stdin（批量 `update-index --stdin`）。
+/// `git -C <repo> <args>`，把 `input` 灌入 stdin（批量 `update-index
+/// --stdin`）。
+///
+/// stdin 由独立线程写入并关闭，stdout/stderr 由独立线程并发排空——任一
+/// 管道超 OS 缓冲都不阻塞其他管道；总时长受 `wtfs_core::DEFAULT_GIT_TIMEOUT`
+/// 限制，超时 kill 并回收子进程。
 pub(crate) fn run_git_with_stdin(repo: &Path, args: &[&str], input: &[u8]) -> Result<GitOutput> {
-    use std::io::Write;
-    let mut child = wtfs_core::hidden_command("git")
+    let mut child = wtfs_core::git_command()
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -53,20 +66,69 @@ pub(crate) fn run_git_with_stdin(repo: &Path, args: &[&str], input: &[u8]) -> Re
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::Git(format!("spawn git failed: {e}")))?;
-    // 输入量级 = 路径列表（~KB/万文件），远小于管道缓冲，先写后读无死锁。
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| Error::Git(format!("write git stdin failed: {e}")))?;
+
+    let stdin = child.stdin.take();
+    let input = input.to_vec();
+    let writer = std::thread::spawn(move || {
+        if let Some(mut stdin) = stdin {
+            // git 提前退出时写端 EPIPE：静默（退出码/stderr 已表达失败）。
+            let _ = stdin.write_all(&input);
+        }
+    });
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_drain = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_drain = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    enum Exit {
+        Done(ExitStatus),
+        TimedOut,
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| Error::Git(format!("wait git failed: {e}")))?;
-    Ok(GitOutput {
-        status: output.status.code(),
-        stdout: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-    })
+    let deadline = Instant::now() + wtfs_core::DEFAULT_GIT_TIMEOUT;
+    let exit = loop {
+        match child
+            .try_wait()
+            .map_err(|e| Error::Git(format!("wait git failed: {e}")))?
+        {
+            Some(status) => break Exit::Done(status),
+            None if Instant::now() >= deadline => break Exit::TimedOut,
+            None => std::thread::sleep(GIT_POLL_INTERVAL),
+        }
+    };
+    if matches!(exit, Exit::TimedOut) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // 子进程终止后管道随即 EOF，排空/写入线程在毫秒级收尾。
+    let stdout = stdout_drain.join().unwrap_or_default();
+    let stderr = stderr_drain.join().unwrap_or_default();
+    let _ = writer.join();
+    match exit {
+        Exit::Done(status) => Ok(GitOutput {
+            status: status.code(),
+            stdout,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        }),
+        Exit::TimedOut => Err(Error::Git(format!(
+            "git {:?} timed out after {:?}: {}",
+            args.first().unwrap_or(&""),
+            wtfs_core::DEFAULT_GIT_TIMEOUT,
+            String::from_utf8_lossy(&stderr).trim()
+        ))),
+    }
 }
 
 /// 非 0 退出码转 [`Error::Git`]（带 stderr）。
@@ -91,6 +153,16 @@ pub(crate) fn validate_oid(oid: &str) -> Result<()> {
             "invalid object id {oid:?} (expected 40-char hex sha1)"
         )))
     }
+}
+
+/// 校验并规范化 oid：64 位 hex 明确报错（sha256 仓库暂不支持），40 位 hex
+/// 统一小写返回——manifest/缓存键与分片文件名全链路大小写无关化。
+pub(crate) fn normalize_oid(oid: &str) -> Result<String> {
+    if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Cas("sha256 object ids are not supported yet".into()));
+    }
+    validate_oid(oid)?;
+    Ok(oid.to_ascii_lowercase())
 }
 
 /// 该 worktree/repo 的绝对 git dir（linked worktree 返回主仓库

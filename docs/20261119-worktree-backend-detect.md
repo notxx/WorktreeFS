@@ -30,6 +30,9 @@ wtfs detect [--repo <path>] [--store-root <path>] [--json]
   （当前目录在 linked worktree 内也能解析）；
 - 检查主仓库的 `.tower/comms` 或 `.tower/worktrees`（只认真正的 Tower
   workspace，避免 `.tower` 临时残留误判）；
+- 检查系统 WinFSP 是否可用（`winfsp.dll` 缺失 → `winfsp-not-found`）；
+- 检查 `.gitattributes` 是否含 `filter=lfs` 或 `working-tree-encoding`
+  （CAS 按需 hydration 不支持 → `lfs-not-supported`）；
 - 只读，不 mount、不创建目录。
 
 ### 输出（`--json`）
@@ -43,16 +46,35 @@ wtfs detect [--repo <path>] [--store-root <path>] [--json]
   "tower_dir": "C:/Users/notxx/Documents/workspace/WorktreeFS/.tower",
   "store_root": "C:/Users/notxx/AppData/Local/wtfs/repos/f3f65b219ee7beb3",
   "mount_point": "C:/Users/notxx/Documents/workspace/WorktreeFS/.tower/worktrees",
+  "repo_id": "f3f65b219ee7beb3",
+  "pipe_name": "\\\\.\\pipe\\wtfs-f3f65b219ee7beb3",
   "version": "0.1.0"
 }
 ```
 
+`repo_id` 是规范化仓库根的 blake3 前 16 hex（store 目录名与之一致），
+`pipe_name` 是该仓库守护进程的控制管道 `\\.\pipe\wtfs-<repo_id>`——两者都
+由 `--repo` 自动派生。
+
 `supported=false` 时 `reason` 是机器可读的短字符串：
 
-- `not-windows`
-- `repo-path-not-found`
-- `not-a-git-repo`
-- `tower-workspace-missing`
+- `not-windows`：非 Windows 平台；
+- `repo-path-not-found`：`--repo` / 当前目录不存在；
+- `git-not-found`：PATH 上找不到 git；
+- `not-a-git-repo`：不在 git 仓库内；
+- `tower-workspace-missing`：主仓库缺 `.tower/comms` 与 `.tower/worktrees`；
+- `winfsp-not-found`：系统未安装 WinFSP（`winfsp.dll`）；
+- `lfs-not-supported`：`.gitattributes` 含 `filter=lfs` 或
+  `working-tree-encoding`，CAS hydration 不支持。
+
+### 多项目并发
+
+同一台机器可同时服务多个仓库：每个仓库的守护进程监听各自的
+`\\.\pipe\wtfs-<repo-id>`、写各自的 `logs/wtfsd-<repo-id>.log`，存储根按
+`repo_id` 隔离，CAS blob 缓存 `%LOCALAPPDATA%\wtfs\cas-cache` 跨仓库共享。
+隔离完全由 wtfs 侧按 `--repo` 自动派生，**已应用的 Kimi Code 补丁不需要
+改动任何调用参数**——补丁仍只传 `--repo <repo>`，两个项目并发
+`worktree-add` / `status` / `unmount` 互不串台（CLI 侧校验仓库归属）。
 
 ## 3. Kimi Code backend 侧
 
@@ -91,6 +113,7 @@ if (detect?.supported) {
 ```bash
 wtfs worktree-add  --repo <repo> --name <wt-N> --base <commit> [--branch <b>] [--create-branch]
 wtfs worktree-remove --repo <repo> --name <wt-N>
+wtfs worktree-status --repo <repo> --name <wt-N>
 ```
 
 `worktree-add` 的实际流程：
@@ -103,6 +126,9 @@ wtfs worktree-remove --repo <repo> --name <wt-N>
 6. 失败时 `RemoveCas` + `git worktree remove --force` 清理。
 
 `worktree-remove`：`RemoveCas` → `git worktree remove --force` → `prune`。
+`worktree-status`：daemon 在线查路由（CAS/B1 都算注册），离线查 store 里
+的真实 worktree——给补丁的 `isRegisteredWorktree` 用，避免对虚拟路径做
+realpath（WinFSP 目录挂载下 Node 的异步 realpath 返回 UNKNOWN）。
 
 已实测（scratch repo，3 文件）：
 
@@ -137,7 +163,7 @@ kimi
 观察点：`wtfs status --json` 出现 worktree，虚拟路径有 `.git`，`git status`
 干净，upper 很小；失败时日志应有 `wtfs worktree-add failed, falling back to git`。
 
-## 5. 实测
+## 6. 实测
 
 - WorktreeFS 仓库（有 `.tower/comms`）：`supported=true`，store/mount 正确；
 - dashboard（有 Tower workspace）：`supported=true`；
@@ -145,7 +171,7 @@ kimi
 - `.tower` 临时残留但无 `comms/worktrees`：`supported=false`，
   `reason=tower-workspace-missing`。
 
-## 6. 提交
+## 7. 提交
 
 - `crates/wtfs-cli/src/lib.rs` 新增 `detect` 子命令；
 - `cargo test -p wtfs-cli` / `cargo check --workspace` 通过。

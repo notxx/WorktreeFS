@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -41,6 +42,8 @@ pub struct VfsConfig {
     pub volume_serial: u32,
     /// 卷标签（`get_volume_info`）。
     pub volume_label: String,
+    /// WinFSP dispatcher 线程数（挂载并发度）。
+    pub dispatcher_threads: u32,
 }
 
 impl VfsConfig {
@@ -51,6 +54,7 @@ impl VfsConfig {
             dedupe_enabled: true,
             volume_serial: wtfs_core::DEFAULT_VOLUME_SERIAL,
             volume_label: "WorktreeFS".to_string(),
+            dispatcher_threads: 4,
         }
     }
 }
@@ -66,6 +70,10 @@ pub struct VfsRegistry {
     template_store: SqliteTemplateStore,
     /// overlay 元数据（一个挂载一份；全部 worktree 共享同一 Db）。
     overlay_store: Arc<SqliteOverlayStore>,
+    /// 当前打开的 VFS 文件句柄数（空闲休眠判据，P1）。
+    open_handles: AtomicUsize,
+    /// 最近活跃时刻（进程启动相对毫秒，[`VfsRegistry::last_activity_elapsed`]）。
+    last_activity_ms: AtomicU64,
 }
 
 struct RegistryEntry {
@@ -84,6 +92,8 @@ impl VfsRegistry {
             backends: DashMap::new(),
             template_store,
             overlay_store,
+            open_handles: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(relative_ms_now()),
         })
     }
 
@@ -93,6 +103,36 @@ impl VfsRegistry {
 
     pub fn overlay_store(&self) -> &Arc<SqliteOverlayStore> {
         &self.overlay_store
+    }
+
+    /// 当前打开的 VFS 文件句柄数（空闲休眠判据：0 句柄 + 0 worktree 才可卸载）。
+    pub fn open_handle_count(&self) -> usize {
+        self.open_handles.load(Ordering::Relaxed)
+    }
+
+    /// 距最近一次 [`VfsRegistry::touch_activity`] 的时长（空闲超时判定用）。
+    pub fn last_activity_elapsed(&self) -> std::time::Duration {
+        let last = self.last_activity_ms.load(Ordering::Relaxed);
+        std::time::Duration::from_millis(relative_ms_now().saturating_sub(last))
+    }
+
+    /// 记录一次活跃（守护进程心跳/句柄操作时间戳）。
+    pub fn touch_activity(&self) {
+        self.last_activity_ms
+            .store(relative_ms_now(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn on_handle_open(&self) {
+        self.open_handles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn on_handle_close(&self) {
+        let prev = self.open_handles.fetch_sub(1, Ordering::Relaxed);
+        debug_assert!(prev >= 1, "open handle count underflow");
+        if prev == 0 {
+            // 防御：配对外的关闭不得把计数回绕成极大值。
+            self.open_handles.store(0, Ordering::Relaxed);
+        }
     }
 
     /// 注册（或重开）一个已构造好的 overlay。daemon（M4）恢复既有注册与
@@ -205,6 +245,14 @@ impl VfsRegistry {
         }
         validate_relative_path(name)?;
 
+        // create_dir_all 前复核 CAS 路由：首查与建目录之间的窗口内显式 CAS
+        // 注册可能已接管，提前退出避免留下孤儿 upper 目录。
+        if matches!(self.get_backend(name), Some(ViewBackend::Cas(_))) {
+            return Err(wtfs_core::Error::Overlay(format!(
+                "worktree {name:?} already registered as a CAS view"
+            )));
+        }
+
         let worktree_id = worktree_id_for_name(name);
         let upper_root = self
             .cfg
@@ -313,9 +361,10 @@ fn long_path(path: &Path) -> PathBuf {
 ///    未就绪不得清位——清位后未挂载的 status 必报全量删除）。
 ///
 /// 视图布局：upper = 真实 worktree 目录（`.git` 经 upper 自然可见）；meta
-/// （标记日志）= `<store_root>/cas-meta/<name>`；cat-file/缓存 = 调用方
-/// 注入的 [`CasShared`]（per-挂载共享）。dev 用挂载卷序列号，mtime 用
-/// 固定纪元——与 `seed_stat_aligned` 写入 index 的值逐位一致。
+/// （标记日志）= `<store_root>/cas-meta/<name_lower>`（统一小写；磁盘已有
+/// 原始大小写的旧目录且小写目录未建时沿用旧目录，保证平滑兼容）；cat-file/
+/// 缓存 = 调用方注入的 [`CasShared`]（per-挂载共享）。dev 用挂载卷序列号，
+/// mtime 用固定纪元——与 `seed_stat_aligned` 写入 index 的值逐位一致。
 pub fn register_cas_worktree(
     registry: &VfsRegistry,
     name: &str,
@@ -339,10 +388,23 @@ pub fn register_cas_worktree(
         // 不能提前报错，继续构造 CAS 后端并由 register_cas 覆盖路由，否则
         // 显式 CAS 注册会永远输给 watcher 的竞态。
     }
-    let mut config = CasViewConfig::new(
-        long_path(real_worktree),
-        registry.config().store_root.join("cas-meta").join(name),
-    );
+    let meta_dir = {
+        let cas_meta_root = registry.config().store_root.join("cas-meta");
+        let lower = cas_meta_root.join(name.to_ascii_lowercase());
+        if lower.is_dir() {
+            lower
+        } else {
+            // 兼容：旧版本以原始大小写落盘标记目录——磁盘已有且小写目录
+            // 未建时沿用旧目录（标记重放不受影响）。
+            let legacy = cas_meta_root.join(name);
+            if legacy.is_dir() {
+                legacy
+            } else {
+                lower
+            }
+        }
+    };
+    let mut config = CasViewConfig::new(long_path(real_worktree), meta_dir);
     // dev 必须与 WinFSP 卷序列号一致（git lstat 的 st_dev 比对口径）。
     config.volume_serial = registry.config().volume_serial;
     config.fixed_stat_epoch_ns = wtfs_core::FIXED_STAT_EPOCH_UNIX_NS;
@@ -377,6 +439,13 @@ fn fnv1a_i63(name: &str) -> i64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     (hash & 0x3FFF_FFFF_FFFF_FFFF).max(1) as i64
+}
+
+/// 进程启动以来的相对毫秒（活跃时间戳的单调基准）。
+fn relative_ms_now() -> u64 {
+    static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = PROCESS_START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis() as u64
 }
 
 #[cfg(test)]

@@ -1,10 +1,10 @@
 //! overlay 元数据的 SQLite 实现（spec §8.2/§8.3：[`OverlayStore`] 契约）。
 //!
 //! M12/B120100 起 overlay 元数据只保留 `worktrees`（注册/状态机/config JSON）。
-//! `whiteouts` / `renames` 两张表随 schema v4 删除：删除墓碑改为 upper 层内的
-//! OverlayFS 同款 `.wh.<name>` 标记文件，rename 映射改为 `meta/redirect/`
-//! 标记（[`crate::overlay_markers`]）——unlink/rmdir 只写一个 O(1) 标记文件，
-//! 不再开 SQLite 写事务；标记随 upper 目录由 gc 整体回收。M11 已删除的
+//! `whiteouts` / `renames` 两张表随 schema v4 删除：删除墓碑改为 append-only
+//! 标记日志 `meta/markers.log`，rename 映射改为 `meta/redirect/` 标记
+//! （[`crate::overlay_markers`]）——unlink/rmdir 只做一次 O(1) 日志追加，
+//! 不再开 SQLite 写事务；标记随 upper/meta 目录由 gc 整体回收。M11 已删除的
 //! `dedupe` / `file_ids` / `stat_cache` 派生表保持删除：upper 物理文件 +
 //! 模板清单本身即权威状态——upper 存在即 Upper、缺失即 Lower；ino =
 //! 路径稳定哈希（[`derive_ino`]）；upper mtime = 真实文件 mtime。
@@ -41,10 +41,14 @@ pub struct WorktreeRegistration {
 
 fn parse_status(s: &str) -> WorktreeState {
     match s {
+        "initializing" => WorktreeState::Initializing,
         "ready" => WorktreeState::Ready,
         "failed" => WorktreeState::Failed,
         "removed" => WorktreeState::Removed,
-        _ => WorktreeState::Initializing,
+        other => {
+            tracing::warn!(status = %other, "unknown worktree status; treating as initializing");
+            WorktreeState::Initializing
+        }
     }
 }
 
@@ -190,10 +194,10 @@ impl OverlayStore for SqliteOverlayStore {
     }
 
     fn unregister(&self, id: WorktreeId) -> Result<()> {
-        // M12：v4 起无子表可级联（whiteouts/renames 已删）。删除标记为 upper
-        // 内的 `.wh.*` 文件，随 upper 目录由 `wtfs gc` 整树回收（spec §6.6）——
-        // 注销路径保持零逐项工作；同 id 重新注册时 [`MarkerStore::clear`]
-        // 会清扫残留标记。
+        // M12：v4 起无子表可级联（whiteouts/renames 已删）。删除标记持久在
+        // `meta/markers.log`，随 upper/meta 目录由 `wtfs gc` 整树回收
+        // （spec §6.6）——注销路径保持零逐项工作；同 id 重新注册时
+        // [`MarkerStore::clear`] 会清扫残留标记。
         self.db
             .with_tx(|tx| {
                 tx.execute("DELETE FROM worktrees WHERE id = ?1", params![id.0])

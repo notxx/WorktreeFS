@@ -27,7 +27,7 @@
 //! 行为按 sparse 规则跳过，M18 挂载后必须清除；代价与语义边界写入报告。
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::gitx::{absolute_git_dir, require_ok, run_git, run_git_with_stdin};
 use crate::manifest::Manifest;
@@ -66,8 +66,7 @@ pub fn add_worktree_no_checkout(base_repo: &Path, target: &Path, branch: &str) -
 /// route A 种子：read-tree + 批量 skip-worktree。返回耗时分解。
 pub fn seed_skip_worktree(worktree: &Path, commit: &str) -> Result<SeedReport> {
     let start = Instant::now();
-    let out = run_git(worktree, &["read-tree", commit])?;
-    require_ok(&out, "git read-tree")?;
+    read_tree_with_retry(worktree, commit)?;
     let read_tree_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let skip_start = Instant::now();
@@ -102,8 +101,7 @@ pub fn seed_stat_aligned(
     use gix_index::hash::Kind;
 
     let start = Instant::now();
-    let out = run_git(worktree, &["read-tree", commit])?;
-    require_ok(&out, "git read-tree")?;
+    read_tree_with_retry(worktree, commit)?;
     let read_tree_ms = start.elapsed().as_secs_f64() * 1000.0;
 
     let rewrite_start = Instant::now();
@@ -140,11 +138,33 @@ pub fn seed_stat_aligned(
             entries += 1;
         }
     }
+    if entries != manifest.len() {
+        return Err(Error::Cas(format!(
+            "index entry count {entries} != manifest file count {} for {commit}",
+            manifest.len()
+        )));
+    }
     // Extensions::default() = 全保留（read-tree 的 cache-tree 与条目 oid
-    // 未变，仍有效）；版本维持读入值（git 2.x 默认 v2）。
-    index
-        .write(gix_index::write::Options::default())
-        .map_err(|e| Error::Cas(format!("write rewritten index failed: {e}")))?;
+    // 未变，仍有效）；版本维持读入值（git 2.x 默认 v2）。落盘走同目录
+    // 临时文件 + sync_all + 原子 rename（write_to 不借道 index.lock，
+    // 避免与并发 git status 的锁竞争直接失败；可见路径零半截 index）。
+    let tmp_path = index_path.with_file_name(format!("index.wtfs-tmp-{}", std::process::id()));
+    let staged = (|| -> Result<()> {
+        let mut out = std::fs::File::create(&tmp_path)?;
+        index
+            .write_to(&mut out, gix_index::write::Options::default())
+            .map_err(|e| Error::Cas(format!("write rewritten index failed: {e}")))?;
+        out.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = staged {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &index_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(Error::Cas(format!("atomic index replace failed: {e}")));
+    }
     let stat_rewrite_ms = rewrite_start.elapsed().as_secs_f64() * 1000.0;
 
     Ok(SeedReport {
@@ -157,7 +177,9 @@ pub fn seed_stat_aligned(
 }
 
 /// 批量清除 skip-worktree 位（M18 挂载态切换；也用于测试里对照验证
-/// "清除后未挂载必然报全量删除"）。
+/// "清除后未挂载必然报全量删除"）。gitlink（submodule）条目保持置位——
+/// 对象库没有其 blob，清位会让 `git status` 立即报 typechange 脏。返回
+/// index 条目总数（含保持置位的 gitlink，与 `SeedReport::entries` 同口径）。
 pub fn clear_skip_worktree(worktree: &Path) -> Result<usize> {
     set_skip_worktree(worktree, false)
 }
@@ -218,14 +240,66 @@ fn set_skip_worktree(worktree: &Path, set: bool) -> Result<usize> {
     } else {
         "--no-skip-worktree"
     };
-    let ls = run_git(worktree, &["ls-files", "-z"])?;
-    require_ok(&ls, "git ls-files")?;
+    if set {
+        let ls = run_git(worktree, &["ls-files", "-z"])?;
+        require_ok(&ls, "git ls-files")?;
+        let args = vec!["update-index", "-z", flag, "--stdin"];
+        let out = run_git_with_stdin(worktree, &args, &ls.stdout)?;
+        require_ok(&out, "git update-index --stdin")?;
+        return Ok(count_entries(&ls.stdout));
+    }
+    // 清位路径：gitlink（submodule）保持 skip-worktree 位。用 --stage 的
+    // 带 mode 记录（`<mode> <oid> <stage>\t<path>\0`）过滤 160000，仅对
+    // 其余条目执行 update-index。
+    let ls = run_git(worktree, &["ls-files", "--stage", "-z"])?;
+    require_ok(&ls, "git ls-files --stage")?;
+    let mut payload = Vec::with_capacity(ls.stdout.len());
+    let mut total = 0usize;
+    for record in ls.stdout.split(|&b| b == 0u8) {
+        if record.is_empty() {
+            continue;
+        }
+        total += 1;
+        let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+            return Err(Error::Cas(format!(
+                "ls-files --stage record without TAB separator: {:?}",
+                String::from_utf8_lossy(record)
+            )));
+        };
+        if record.starts_with(b"160000 ") {
+            continue;
+        }
+        payload.extend_from_slice(&record[tab + 1..]);
+        payload.push(0u8);
+    }
     let args = vec!["update-index", "-z", flag, "--stdin"];
-    let out = run_git_with_stdin(worktree, &args, &ls.stdout)?;
+    let out = run_git_with_stdin(worktree, &args, &payload)?;
     require_ok(&out, "git update-index --stdin")?;
-    Ok(ls
-        .stdout
-        .split(|&b| b == 0u8)
-        .filter(|p| !p.is_empty())
-        .count())
+    Ok(total)
+}
+
+/// `-z` 记录流的 NUL 分隔条目数（`SeedReport::entries` 口径）。
+fn count_entries(raw: &[u8]) -> usize {
+    raw.split(|&b| b == 0u8).filter(|p| !p.is_empty()).count()
+}
+
+/// `git read-tree <commit>`：`index.lock` 被并发 git 进程（如后台
+/// `status` 刷新 index）短暂占用时，最多退避重试 5 次 × 50ms。
+fn read_tree_with_retry(worktree: &Path, commit: &str) -> Result<()> {
+    const MAX_RETRIES: usize = 5;
+    const RETRY_BACKOFF: Duration = Duration::from_millis(50);
+    let args = ["read-tree", commit];
+    let mut retries = 0usize;
+    loop {
+        let out = run_git(worktree, &args)?;
+        if out.ok() {
+            return Ok(());
+        }
+        if !out.stderr.contains("index.lock") || retries >= MAX_RETRIES {
+            require_ok(&out, "git read-tree")?;
+            return Ok(());
+        }
+        retries += 1;
+        std::thread::sleep(RETRY_BACKOFF);
+    }
 }

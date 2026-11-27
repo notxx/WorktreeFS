@@ -275,15 +275,18 @@ pub fn process_cpu_times() -> (u64, u64) {
     }
 }
 
-/// 文本报告：计数/累计/均值/最大 + 最慢调用 Top-32。禁用时返回提示行。
+/// 文本报告：计数/累计/均值/最大 + 最慢调用 Top-32。
+/// 未启用且无任何样本时只输出提示行（原实现因表头先行落笔该分支不可达）。
 pub fn report() -> String {
     let mut out = String::new();
     let _ = writeln!(out, "{:<26} {:>9} {:>11} {:>9} {:>9}", "metric", "count", "total(ms)", "mean(us)", "max(us)");
+    let mut has_rows = false;
     for (i, c) in COUNTERS.iter().enumerate() {
         let count = c.count.load(Ordering::Relaxed);
         if count == 0 {
             continue;
         }
+        has_rows = true;
         let total = c.total_ns.load(Ordering::Relaxed);
         let max = c.max_ns.load(Ordering::Relaxed);
         let _ = writeln!(
@@ -298,6 +301,7 @@ pub fn report() -> String {
     }
     let slow = slow_slot().lock();
     if !slow.is_empty() {
+        has_rows = true;
         let _ = writeln!(out, "-- slowest calls (>= {} us) --", SLOW_NS / 1000);
         for c in slow.iter().take(SLOW_KEEP) {
             let _ = writeln!(
@@ -309,8 +313,10 @@ pub fn report() -> String {
             );
         }
     }
-    if out.is_empty() {
-        out.push_str("(profiler disabled; set WTFS_VFS_PROFILE=1)\n");
+    drop(slow);
+    if !has_rows && !enabled() {
+        out.clear();
+        let _ = writeln!(out, "(profiler disabled; set WTFS_VFS_PROFILE=1)");
     }
     out
 }
@@ -319,41 +325,91 @@ pub fn report() -> String {
 mod tests {
     use super::*;
 
+    /// 全部计量点，顺序与枚举定义一致。新增 [`Metric`] 变体时必须同步扩展
+    /// 本数组与 [`NAMES`]——长度/对位断言会强制两处同时更新。
+    const ALL_METRICS: [Metric; 35] = [
+        Metric::CbGetSecurityByName,
+        Metric::CbOpen,
+        Metric::CbCreate,
+        Metric::CbOverwrite,
+        Metric::CbGetFileInfo,
+        Metric::CbGetSecurity,
+        Metric::CbCleanup,
+        Metric::CbClose,
+        Metric::CbReadDirectory,
+        Metric::CbRead,
+        Metric::CbWrite,
+        Metric::CbFlush,
+        Metric::CbSetBasicInfo,
+        Metric::CbSetDelete,
+        Metric::CbSetFileSize,
+        Metric::CbRename,
+        Metric::OvStat,
+        Metric::OvResolve,
+        Metric::OvList,
+        Metric::OvListStat,
+        Metric::OvChildStat,
+        Metric::OvDeriveIno,
+        Metric::OvMapToLower,
+        Metric::NtSymlinkMetadata,
+        Metric::NtIsDirProbe,
+        Metric::NtMetadata,
+        Metric::NtReadDir,
+        Metric::NtDirEntryMeta,
+        Metric::NtOpenFile,
+        Metric::NtReadFile,
+        Metric::NtSetModified,
+        Metric::NtCreateDirAll,
+        Metric::NtCopyFile,
+        Metric::NtRename,
+        Metric::NtRemoveFile,
+    ];
+
     #[test]
-    fn metric_names_table_matches_enum() {
+    fn metric_names_table_matches_enum_exhaustively() {
         assert_eq!(NAMES.len(), COUNTERS.len(), "NAMES 与 COUNTERS 等长");
-        for m in [
-            Metric::CbGetSecurityByName,
-            Metric::CbOpen,
-            Metric::CbGetFileInfo,
-            Metric::CbReadDirectory,
-            Metric::CbCleanup,
-            Metric::CbClose,
-            Metric::OvStat,
-            Metric::OvChildStat,
-            Metric::OvDeriveIno,
-            Metric::NtSymlinkMetadata,
-            Metric::NtIsDirProbe,
-            Metric::NtMetadata,
-            Metric::NtReadDir,
-            Metric::NtRemoveFile,
-        ] {
+        assert_eq!(
+            ALL_METRICS.len(),
+            NAMES.len(),
+            "Metric 变体数必须与 NAMES/COUNTERS 等长（新增变体须同步扩表）"
+        );
+        for (i, m) in ALL_METRICS.iter().enumerate() {
+            assert_eq!(m.name(), NAMES[i], "variant at slot {i} must match NAMES");
             assert!(!m.name().is_empty());
-            assert!(NAMES.contains(&m.name()));
         }
+        // 报告按名归因：名字两两不同。
+        let mut names: Vec<&str> = ALL_METRICS.iter().map(|m| m.name()).collect();
+        let before = names.len();
+        names.sort_unstable();
+        names.dedup();
+        let duplicates = before - names.len();
+        assert_eq!(duplicates, 0, "metric names must be unique");
     }
 
     #[test]
     fn record_and_reset_and_report() {
         reset();
-        record(Metric::OvStat, 1_500);
+        // 全量落账：每个计量点恰好 +1 且快照可读回。
+        for m in ALL_METRICS {
+            record(m, 1_500);
+        }
         record_with_path(Metric::CbGetSecurityByName, 250_000, || "\\wt-1\\x".into());
+        assert_eq!(metric_snapshot(Metric::OvStat), (1, 1_500));
+        assert_eq!(metric_snapshot(Metric::NtRemoveFile), (1, 1_500));
         let text = report();
         assert!(text.contains("ov.stat"), "{text}");
         assert!(text.contains("cb.get_security_by_name"), "{text}");
         assert!(text.contains("slowest calls"), "{text}");
         assert!(text.contains("\\wt-1\\x"), "{text}");
+        // 修复回归：未启用且无样本时输出提示行、不带空表头；启用时正常出表。
         reset();
-        assert!(!report().contains("ov.stat"), "reset 必须清零");
+        let text = report();
+        assert!(!text.contains("ov.stat"), "reset 必须清零");
+        if enabled() {
+            assert!(!text.contains("profiler disabled"), "{text}");
+        } else {
+            assert!(text.contains("profiler disabled"), "{text}");
+            assert!(!text.contains("metric"), "提示分支不得带出空表头: {text}");
+        }
     }
 }

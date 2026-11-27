@@ -159,16 +159,27 @@ impl MarkerLog {
         buf.push(op);
         buf.extend_from_slice(rel.as_bytes());
         let mut guard = self.log.lock();
-        let handle = guard.get_or_insert_with(|| {
-            if let Some(parent) = self.log_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        let handle = match guard.as_mut() {
+            Some(handle) => handle,
+            None => {
+                // 懒打开：目录创建/文件打开失败以 Error::Io 传播，绝不
+                // panic 或吞错（M-P4）。
+                if let Some(parent) = self.log_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&self.log_path)
+                    .map_err(|e| {
+                        Error::Io(std::io::Error::new(
+                            e.kind(),
+                            format!("open markers.log: {e}"),
+                        ))
+                    })?;
+                guard.insert(file)
             }
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.log_path)
-                .expect("markers.log must open")
-        });
+        };
         handle.write_all(&buf).map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),

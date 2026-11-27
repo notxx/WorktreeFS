@@ -7,6 +7,8 @@ edition.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossbeam-channel.workspace = true
+dashmap.workspace = true
+lru.workspace = true
 parking_lot.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
@@ -17,7 +19,7 @@ tracing-subscriber.workspace = true
 wtfs-core = { path = "../wtfs-core" }
 wtfs-cas = { path = "../wtfs-cas" }
 wtfs-vfs = { path = "../wtfs-vfs" }
-# 控制管道（\\.\pipe\wtfs）服务端所需：workspace 的 windows 条目 feature 不够，
+# 控制管道（\\.\pipe\wtfs*）服务端所需：workspace 的 windows 条目 feature 不够，
 # 这里不用 workspace 继承，声明超集（同版本在构建图内自动统一）。
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",

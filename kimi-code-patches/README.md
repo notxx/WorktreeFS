@@ -36,22 +36,32 @@ C:\Users\notxx\AppData\Local\mise\installs\npm-moonshot-ai-kimi-code\latest\node
 
 ### 应用
 
-先确认版本一致，并确认 `dist/main.mjs` 是未打补丁的 pristine 版本（对照 `sha256.txt`）。备份：
+先确认版本一致，再用 `sha256sum` 校验 `dist/main.mjs` 是未打补丁的 pristine
+版本：输出必须与 `sha256.txt` 第一行（pristine）完全一致。不一致说明目标
+文件已被改动过（旧补丁残留或版本不符），补丁上下文可能错位，此时禁止应用，
+先按 `### 恢复` 还原 pristine 再继续。校验通过后备份：
 
 ```bash
 PKG="/c/Users/notxx/AppData/Local/mise/installs/npm-moonshot-ai-kimi-code/latest/node_modules/@moonshot-ai/kimi-code"
+sha256sum "$PKG/dist/main.mjs"
+# 必须等于 sha256.txt 第一行：
+# acd6894e2e2db50d37c449eefe9d3549a0177bd2d12cf17a8e1da94c60eb359f  pristine dist/main.mjs
 cp "$PKG/dist/main.mjs" "$PKG/dist/main.mjs.wtfs-backup"
 ```
 
 应用（二选一）：
 
 ```bash
-# GNU patch（Git Bash）
-patch -p1 -d "$PKG" --batch < kimi-code-patches/2.5.0/wtfs-backend.patch
+# GNU patch（Git Bash）；--fuzz=0 禁止模糊匹配：上下文有任何偏移即报错
+# 失败，防止补丁打偏位置污染构建产物（patch 默认 fuzz=2 会强行错位套用）
+patch --fuzz=0 -p1 -d "$PKG" --batch < kimi-code-patches/2.5.0/wtfs-backend.patch
 
-# git apply；必须关闭 autocrlf，否则换行会被转成 CRLF
+# git apply；本身零 fuzz，但必须关闭 autocrlf，否则换行会被转成 CRLF
 cd "$PKG" && git -c core.autocrlf=false apply -p1 /path/to/kimi-code-patches/2.5.0/wtfs-backend.patch
 ```
+
+应用后再校验一次：`sha256sum "$PKG/dist/main.mjs"` 应等于 `sha256.txt`
+第二行（patched）。
 
 ### 恢复
 
@@ -60,6 +70,17 @@ cp "$PKG/dist/main.mjs.wtfs-backup" "$PKG/dist/main.mjs"
 ```
 
 这会同时撤销 wtfs backend 与 `windowsHide` 补丁。
+
+### 升级 Kimi Code 前
+
+升级会整体覆盖 `dist/main.mjs`（已打的补丁与旧备份一并失效）：
+
+1. 升级前先按 `### 恢复` 还原 pristine 备份（或确认旧备份已无保留价值再让
+   升级覆盖）；
+2. 升级后对新的 pristine `main.mjs` 重新 `sha256sum`，并按新版本重新生成
+   `kimi-code-patches/<新版本>/wtfs-backend.patch` 与 `sha256.txt`；
+3. 不要把旧版本补丁直接套到新构建产物上（行号与上下文都可能变化），配合
+   `--fuzz=0` 可让错配直接失败而不是打偏。
 
 ### 注意
 

@@ -28,8 +28,10 @@
 //!   追加。
 //! * M9/B090100 暂存写零拷贝终裁：[`Overlay::finish_staged`] 接收暂存期已
 //!   流式算好的哈希/长度/内容（内存或溢写路径），一致 → 丢弃回落 lower
-//!   （零 upper 文件、零 fsync、零临时副本）；否则溢写同卷改名 / 内存经
-//!   TEMP_PREFIX 临时文件原子改名，恰好一次 fsync。[`Overlay::write_from`]
+//!   （零 upper 文件、零临时副本；内存暂存零 fsync）；否则溢写同卷改名 /
+//!   内存经 TEMP_PREFIX 临时文件原子改名，恰好一次 fsync（溢写的 fsync 在
+//!   元数据锁外完成）。copy_up / rename 的 lower 源拷贝同样经同目录临时
+//!   文件 + fsync + 原子 rename。[`Overlay::write_from`]
 //!   保留给 ready 就地与通用写；[`OverlayIoStats`] 插桩 upper 物化与 fsync
 //!   次数（测试/诊断）。
 //! * M11：`dedupe` / `file_ids` / `stat_cache` 三张派生表删除（schema v3）。
@@ -47,6 +49,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lru::LruCache;
 use parking_lot::{Mutex, MutexGuard};
 
 use std::sync::atomic::AtomicI64 as DiagAtomic;
@@ -93,8 +96,9 @@ impl OverlayIoStats {
         self.upper_writes.load(Ordering::Relaxed)
     }
 
-    /// `File::sync_all` 调用次数（M9 起 = 物化 upper 的文件数，干净 checkout
-    /// 为 0）。
+    /// `File::sync_all` 调用次数（物化 upper 的文件数 + copy_up/rename 的
+    /// lower 源拷贝 + 溢写锁前预 fsync；溢写随后 dedupe 回落只计 fsync 不计
+    /// 物化，内存暂存的干净 checkout 为 0）。
     pub fn fsyncs(&self) -> u64 {
         self.fsyncs.load(Ordering::Relaxed)
     }
@@ -230,6 +234,44 @@ fn join_rel(dir: &str, name: &str) -> String {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// upper 负存在缓存容量（有界 LRU；超容逐出最久未用条目，防长会话无界增长）。
+const UPPER_NEG_CACHE_CAP: usize = 65_536;
+
+fn new_upper_neg_cache() -> LruCache<String, ()> {
+    LruCache::new(std::num::NonZeroUsize::new(UPPER_NEG_CACHE_CAP).unwrap())
+}
+
+/// upper 负存在缓存的精确失效：pop 该视图路径及其全部祖先目录键（单文件
+/// upper 变更只影响这条链的存在性，其余负条目保持有效）。
+fn upper_neg_pop_path(neg: &mut LruCache<String, ()>, rel: &str) {
+    let _ = neg.pop(rel);
+    let mut cur = rel;
+    while let Some(idx) = cur.rfind('/') {
+        cur = &cur[..idx];
+        let _ = neg.pop(cur);
+    }
+}
+
+/// copy-up / rename 的 lower 源拷贝临时文件名（`TEMP_PREFIX` 前缀：视图隐藏、
+/// 崩溃残留由 gc 回收；`-c-` 段区分于写入暂存，便于诊断残留来源）。
+fn copy_temp_name() -> String {
+    format!(
+        "{TEMP_PREFIX}-c-{}-{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 临时文件原子替换最终 upper 路径；失败清理临时文件（upper 端零半截可见
+/// 文件；崩溃残留由 gc 回收）。
+fn rename_tmp_into_place(tmp: &Path, final_path: &Path) -> Result<()> {
+    if let Err(e) = std::fs::rename(tmp, final_path) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// lower（模板清单）的内存索引：文件表 + 目录集合 + 每目录直接子项。
 /// Overlay 打开时一次构建（O(模板文件数)）；解析/枚举/stat 全部内存查询——
 /// 旧的"list 全表前缀过滤"与"has_lower_dir 逐 key starts_with"分别被
@@ -304,15 +346,18 @@ pub struct Overlay {
     /// upper 负存在缓存（M14/B140100）：确证"upper 无此视图路径"的 rel 集合
     /// （探测错误仅 raw_os_error 2/3 视为确证不存在，见 [`Overlay::probe_upper`]）。
     /// 只缓存负结果——"存在"永不缓存（正结果一律真探测，脏 worktree 的
-    /// stat/读取语义与无缓存时逐字节一致）。upper 任何物理变更
-    /// （create/copy_up/staged 物化/写/删/改名）经 [`MetaCtx::touch_upper`] /
-    /// [`Overlay::note_upper_mutation`] 整体清空——git worktree remove 这类
-    /// "只删 lower"的窗口里零 upper 变更，整窗缓存存活，每 unlink ~10 次
-    /// NT 探测收敛为每路径首次一次。独立于 `meta` 锁；加锁次序恒为
-    /// meta → upper_neg（probe_upper 在持 meta 时获取本锁），无反向路径。
-    /// 旁路直写 upper（绕过 FS 的外部编辑）在下一次 FS 侧 upper 变更前
-    /// 不可见；upper 目录是 daemon 私有存储，不在受支持语义内（docs §限制）。
-    upper_neg: Mutex<HashSet<String>>,
+    /// stat/读取语义与无缓存时逐字节一致）。有界 LRU
+    /// （[`UPPER_NEG_CACHE_CAP`]，超容逐出最久未用条目）。失效策略：
+    /// core 写路径的单文件变更精确失效该路径及其祖先目录键
+    /// （[`MetaCtx::touch_upper_path`] / [`Overlay::touch_upper_path_unlocked`]），
+    /// 目录级 rename/remove 与 VFS 旁路变更（[`Overlay::note_upper_mutation`]）
+    /// 整表清空——git worktree remove 这类"只删 lower"的窗口里零 upper 变更，
+    /// 整窗缓存存活，每 unlink ~10 次 NT 探测收敛为每路径首次一次。独立于
+    /// `meta` 锁；加锁次序恒为 meta → upper_neg（probe_upper 在持 meta 时
+    /// 获取本锁），无反向路径。旁路直写 upper（绕过 FS 的外部编辑）在下一次
+    /// 失效前不可见；upper 目录是 daemon 私有存储，不在受支持语义内
+    /// （docs §限制）。
+    upper_neg: Mutex<LruCache<String, ()>>,
     /// I/O 插桩计数（upper 物化 / fsync；测试与诊断用）。
     io: OverlayIoStats,
 }
@@ -336,7 +381,7 @@ struct MetaCtx<'a> {
     guard: MutexGuard<'a, MetaState>,
     markers: &'a MarkerStore,
     /// upper 负存在缓存（[`Overlay::upper_neg`] 文档）；加锁次序 meta → 本锁。
-    upper_neg: &'a Mutex<HashSet<String>>,
+    upper_neg: &'a Mutex<LruCache<String, ()>>,
 }
 
 impl<'a> MetaCtx<'a> {
@@ -380,11 +425,17 @@ impl<'a> MetaCtx<'a> {
         Ok(())
     }
 
-    /// upper 物理变更：负存在缓存整体失效（调用方已持镜像锁）。
+    /// upper 目录级物理变更（整树搬迁/删除）：负存在缓存整表失效（调用方
+    /// 已持镜像锁）。单文件变更用 [`MetaCtx::touch_upper_path`]。
     fn touch_upper(&mut self) {
         self.upper_neg.lock().clear();
     }
 
+    /// upper 单文件变更：精确失效该视图路径及其祖先目录键，其余负条目
+    /// 保留（删除不产生新的正存在，同样只需 pop）。
+    fn touch_upper_path(&mut self, rel: &str) {
+        upper_neg_pop_path(&mut self.upper_neg.lock(), rel);
+    }
 }
 
 impl Overlay {
@@ -407,7 +458,7 @@ impl Overlay {
                 initializing: true,
                 ..MetaState::default()
             }),
-            upper_neg: Mutex::new(HashSet::new()),
+            upper_neg: Mutex::new(new_upper_neg_cache()),
             config,
             io: OverlayIoStats::default(),
         })
@@ -437,7 +488,7 @@ impl Overlay {
                 whites: loaded.whites,
                 redirects: loaded.redirects,
             }),
-            upper_neg: Mutex::new(HashSet::new()),
+            upper_neg: Mutex::new(new_upper_neg_cache()),
             config,
             io: OverlayIoStats::default(),
         })
@@ -526,10 +577,18 @@ impl Overlay {
 
     /// upper 物理变更（VFS 侧入口）：负存在缓存整体失效。create_inner /
     /// open_fresh_upper 等不经 wtfs-core 写路径的 upper 变更点调用；持锁
-    /// 镜像的 core 内部路径用 [`MetaCtx::touch_upper`]（勿与本方法在持
-    /// meta 锁时混用，次序见 [`Overlay::upper_neg`] 文档）。
+    /// 镜像的 core 内部路径用 [`MetaCtx::touch_upper`] /
+    /// [`MetaCtx::touch_upper_path`]（勿与本方法在持 meta 锁时混用，次序见
+    /// [`Overlay::upper_neg`] 文档）。
     pub fn note_upper_mutation(&self) {
         self.upper_neg.lock().clear();
+    }
+
+    /// upper 单文件变更的锁外精确失效（[`MetaCtx::touch_upper_path`] 的无
+    /// 镜像锁形态；write_from 的 staging 段在获取 meta 锁前调用）。只 pop
+    /// 不 put，与持锁路径并发时缓存只会朝"更空"漂移，无陈旧正存在风险。
+    fn touch_upper_path_unlocked(&self, rel: &str) {
+        upper_neg_pop_path(&mut self.upper_neg.lock(), rel);
     }
 
     /// resolve 的 upper 探测（M14）：负存在缓存命中即跳过 NT 探测。
@@ -551,14 +610,14 @@ impl Overlay {
             if neg.contains(rel) {
                 return None;
             }
-            neg.insert(rel.to_string());
+            let _ = neg.put(rel.to_string(), ());
         }
         let span = Span::start();
         let md = std::fs::symlink_metadata(upper_path);
         span.done_with_path(Metric::NtSymlinkMetadata, || rel.to_string());
         match md {
             Ok(md) => {
-                self.upper_neg.lock().remove(rel);
+                let _ = self.upper_neg.lock().pop(rel);
                 Some(md)
             }
             Err(e) => {
@@ -568,7 +627,7 @@ impl Overlay {
                 // "不存在"，立即回收登记、下次重探。（错误本身仍按既有
                 // 语义视为无 upper，与 M14 前的 `md.ok()` 一致。）
                 if !matches!(e.raw_os_error(), Some(2) | Some(3)) {
-                    self.upper_neg.lock().remove(rel);
+                    let _ = self.upper_neg.lock().pop(rel);
                 }
                 None
             }
@@ -922,12 +981,18 @@ impl Overlay {
             }
             let view_child = join_rel(dir_rel, name);
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-            // 条目元数据失败按错误传播（与旧逐项 stat 的 fs::metadata 一致）。
+            // 条目元数据失败：NotFound = 条目在 readdir 与 metadata 之间被
+            // 并发删除，跳过该条目（与 [`Overlay::list`] 的单条目容错语义
+            // 对齐）；其余错误照旧传播（与旧逐项 stat 的 fs::metadata 一致）。
             let md = {
                 let span = Span::start();
-                let md = entry.metadata().map_err(Error::Io);
+                let md = entry.metadata();
                 span.done_with_path(Metric::NtDirEntryMeta, || view_child.clone());
-                md?
+                match md {
+                    Ok(md) => md,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(Error::Io(e)),
+                }
             };
             let st = if is_dir {
                 let mtime = metadata_mtime_ns(&md);
@@ -1003,10 +1068,10 @@ impl Overlay {
             .ok_or_else(|| Error::Overlay(format!("bad upper path for {rel:?}")))?;
         std::fs::create_dir_all(parent)?;
         // P2-2：create_dir_all 之后的所有出口（含 staged/rename 的错误提前
-        // return）都已物理建过 upper 祖先目录——此处失效一次覆盖全部出口
-        // （成功出口稍后的 touch_upper 双清无害）。note_upper_mutation 不依赖
-        // meta 锁：此时镜像锁尚未持有。
-        self.note_upper_mutation();
+        // return）都已物理建过 upper 祖先目录——此处精确失效该路径及其祖先
+        // 一次覆盖全部出口（成功出口稍后的失效双清无害）。此时镜像锁尚未
+        // 持有，用锁外入口；不清空整表，保留无关负条目。
+        self.touch_upper_path_unlocked(rel);
         let tmp = parent.join(format!(
             "{TEMP_PREFIX}-{}-{}",
             std::process::id(),
@@ -1047,15 +1112,17 @@ impl Overlay {
                 if t.hash == hash {
                     if !ancestor_whiteout_blocks(&mapped, &ctx.guard.whites) {
                         // 与模板一致且 lower 视图可见（路径自身的 whiteout 会被
-                        // remove_whiteout 撤销）：丢弃副本回落 lower。
-                        // copy-up 后改回模板内容同样回收。
+                        // remove_whiteout 撤销）：丢弃副本回落 lower，copy-up
+                        // 后改回模板内容同样回收。崩溃安全顺序：先撤销
+                        // whiteout 再删 upper——任意中间崩溃态下文件都可见且
+                        // 内容正确（upper 幸存时内容与模板一致，Upper 优先级
+                        // 照常显示）。
                         let _ = std::fs::remove_file(&tmp);
+                        ctx.remove_whiteout(&mapped)?;
                         if final_path.symlink_metadata().is_ok() {
                             std::fs::remove_file(&final_path)?;
-                            ctx.touch_upper();
+                            ctx.touch_upper_path(rel);
                         }
-                        // 缓存无条目时零事务（M8：per-file 无用功短路）。
-                        ctx.remove_whiteout(&mapped)?;
                         return Ok((DedupeState::Lower, size));
                     }
                     // 祖先目录被 whiteout：回落会让刚写入的文件不可见——
@@ -1065,8 +1132,8 @@ impl Overlay {
         }
         // 落 upper（模板缺失 → 全量 copy 兜底，一样正确）；mtime = 真实文件
         // mtime（rename 保留写入时刻），无需发放/落库。
-        std::fs::rename(&tmp, &final_path)?;
-        ctx.touch_upper();
+        rename_tmp_into_place(&tmp, &final_path)?;
+        ctx.touch_upper_path(rel);
         self.io.record_upper_write();
         let state = if template_entry.is_some() {
             DedupeState::Upper
@@ -1083,19 +1150,24 @@ impl Overlay {
     /// 据此终裁，不再把内容重写进临时副本：
     ///
     /// * `hash` 与模板一致且无祖先目录 whiteout → 丢弃内容、记
-    ///   [`DedupeState::Lower`]、删除溢写文件：**零 upper 文件、零 fsync、
-    ///   零临时副本**（干净 checkout 的目标路径；copy-up 后改回模板内容的
-    ///   回收语义与 `write_from` 一致，既有 upper 一并删除）。
+    ///   [`DedupeState::Lower`]、删除溢写文件：**零 upper 文件、零临时副本**
+    ///   （copy-up 后改回模板内容的回收语义与 `write_from` 一致，既有 upper
+    ///   一并删除）。
     /// * 否则物化 upper：[`StagedContent::Spill`] 在 upper 目录内同卷改名到
     ///   最终 upper 路径，[`StagedContent::Memory`] 写 upper 内 TEMP_PREFIX
     ///   隐藏临时文件后原子改名（P2-1：两条路径的最终 upper 路径都零半截
-    ///   文件），随后**恰好一次 fsync**（溢写先 fsync 再 rename：数据先于
-    ///   可见性落盘，崩溃不留半截可见文件）。记 `Upper`/`New` 决策、撤销
-    ///   whiteout（M12：镜像 + 标记文件即时持久，零事务）；
-    ///   mtime = 真实文件 mtime。
+    ///   文件），随后**恰好一次 fsync**（数据先于可见性落盘，崩溃不留半截
+    ///   可见文件）。记 `Upper`/`New` 决策、撤销 whiteout（M12：镜像 + 标记
+    ///   文件即时持久，零事务）；mtime = 真实文件 mtime。
     ///
-    /// `Spill` 的句柄必须已由调用方关闭。返回 (决策, 字节数)；失败时溢写
-    /// 文件保留（调用方 best-effort 清理），upper 既有内容不受影响。
+    /// 溢写的 `sync_all` 在获取元数据锁之前完成（大文件 fsync 可达毫秒级，
+    /// 不阻塞同 worktree 的其他元数据操作，与 `write_from` 的"先落盘后裁决"
+    /// 形状一致——随后 dedupe 回落时该次 fsync 仍计入 [`OverlayIoStats`]）。
+    /// Windows 的 FlushFileBuffers 要求写访问句柄，只读打开必报
+    /// ERROR_ACCESS_DENIED，因此以读+写重开。dedupe 回落的崩溃安全顺序：
+    /// 先撤销 whiteout 再删 upper/spill，任意中间崩溃态下文件都可见且内容
+    /// 正确。Spill 的句柄必须已由调用方关闭。返回 (决策, 字节数)；失败时
+    /// 溢写文件保留（调用方 best-effort 清理），upper 既有内容不受影响。
     pub fn finish_staged(
         &self,
         rel: &str,
@@ -1110,22 +1182,32 @@ impl Overlay {
             )));
         }
         let final_path = self.upper_abs(rel);
+        // 锁前预 fsync：数据先于可见性落盘的前提，且缩小元数据锁临界区。
+        if let StagedContent::Spill(spill) = &content {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(spill)?;
+            f.sync_all()?;
+            drop(f);
+            self.io.record_fsync();
+        }
         let mut ctx = self.meta_ctx();
         let mapped = self.mapped_or_same(&ctx, rel)?;
         let template_entry = self.lookup_lower(&mapped);
         if self.config.dedupe_enabled && template_entry.as_ref().is_some_and(|t| t.hash == hash) {
             if !ancestor_whiteout_blocks(&mapped, &ctx.guard.whites) {
                 // 与模板一致且 lower 视图可见（路径自身的 whiteout 会被
-                // remove_whiteout 撤销）：丢弃暂存内容回落 lower。
+                // remove_whiteout 撤销）：丢弃暂存内容回落 lower；先撤销
+                // whiteout 再删 upper/spill（崩溃安全，见方法文档）。
+                ctx.remove_whiteout(&mapped)?;
                 if let StagedContent::Spill(spill) = &content {
                     std::fs::remove_file(spill)?;
                 }
                 if final_path.symlink_metadata().is_ok() {
                     std::fs::remove_file(&final_path)?;
-                    ctx.touch_upper();
+                    ctx.touch_upper_path(rel);
                 }
-                // 缓存无条目时零事务（M8：per-file 无用功短路）。
-                ctx.remove_whiteout(&mapped)?;
                 return Ok((DedupeState::Lower, size));
             }
             // 祖先目录被 whiteout：回落会让刚写入的文件不可见——保留内容
@@ -1136,23 +1218,13 @@ impl Overlay {
             .ok_or_else(|| Error::Overlay(format!("bad upper path for {rel:?}")))?;
         std::fs::create_dir_all(parent)?;
         // P2-2：同 write_from——此后任何错误出口（Memory 臂 rename 失败等）
-        // 祖先目录已存在，先失效一次。
-        ctx.touch_upper();
+        // 祖先目录已存在，精确失效覆盖全部出口。
+        ctx.touch_upper_path(rel);
         match content {
             StagedContent::Spill(spill) => {
-                // 先 fsync 溢写内容再同卷 rename：恰好一次 fsync，且数据先于
-                // 文件出现在视图中（崩溃不留半截可见文件）。Windows 的
-                // FlushFileBuffers 要求写访问句柄，只读打开必报
-                // ERROR_ACCESS_DENIED，因此以读+写重开。
-                let f = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&spill)?;
-                f.sync_all()?;
-                drop(f);
-                self.io.record_fsync();
+                // 同卷 rename（fsync 已在锁前完成）。
                 std::fs::rename(&spill, &final_path)?;
-                ctx.touch_upper();
+                ctx.touch_upper_path(rel);
             }
             StagedContent::Memory(data) => {
                 debug_assert_eq!(data.len() as u64, size, "memory staged size mismatch");
@@ -1176,11 +1248,8 @@ impl Overlay {
                     return Err(e.into());
                 }
                 self.io.record_fsync();
-                if let Err(e) = std::fs::rename(&tmp, &final_path) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(e.into());
-                }
-                ctx.touch_upper();
+                rename_tmp_into_place(&tmp, &final_path)?;
+                ctx.touch_upper_path(rel);
             }
         }
         self.io.record_upper_write();
@@ -1231,10 +1300,10 @@ impl Overlay {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                // P2-2：create_dir_all 可能已建祖先，先失效再建文件。
-                ctx.touch_upper();
+                // P2-2：create_dir_all 可能已建祖先，先精确失效再建文件。
+                ctx.touch_upper_path(rel);
                 std::fs::File::create(&path)?;
-                ctx.touch_upper();
+                ctx.touch_upper_path(rel);
                 self.io.record_upper_write();
                 Ok(())
             }
@@ -1242,8 +1311,30 @@ impl Overlay {
         }
     }
 
+    /// lower 源 → upper 同目录临时文件的拷贝（`sync_all` 落盘，尚未可见）；
+    /// 失败清理临时文件。调用方随后经 [`rename_tmp_into_place`] 原子替换
+    /// （copy_up / rename 的 lower 源共用）。
+    fn stage_copy_to_temp(&self, src: &Path, parent: &Path) -> Result<PathBuf> {
+        let tmp = parent.join(copy_temp_name());
+        let staged = (|| -> std::io::Result<()> {
+            let mut src_file = std::fs::File::open(src)?;
+            let mut dst = std::fs::File::create(&tmp)?;
+            std::io::copy(&mut src_file, &mut dst)?;
+            dst.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = staged {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        self.io.record_fsync();
+        Ok(tmp)
+    }
+
     /// copy-up：lower 内容复制到 upper 以便就地修改；已在 upper 则返回其路径。
-    /// 刚复制的副本与模板内容一致，mtime 归一到 per-worktree epoch
+    /// 拷贝经同目录 `.wtfs-tmp-c-*` 临时文件 + `sync_all` + 原子 rename——
+    /// 中途失败只残留对视图隐藏的临时文件（gc 回收），绝不在 upper 留下半截
+    /// 可见文件。刚复制的副本与模板内容一致，mtime 归一到 per-worktree epoch
     /// （best-effort）——stat 在 copy-up 前后保持 lower 固定值，git index
     /// 对齐不被 copy-up 打破；真实修改会自然刷新真实 mtime。
     pub fn copy_up(&self, rel: &str) -> Result<Option<PathBuf>> {
@@ -1252,13 +1343,15 @@ impl Overlay {
         let mut ctx = self.meta_ctx();
         match self.resolve_with(&ctx, rel)? {
             Resolution::Lower { path, .. } => {
-                if let Some(parent) = final_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                // P2-2：create_dir_all 可能已建祖先，先失效再拷贝。
-                ctx.touch_upper();
-                std::fs::copy(&path, &final_path)?;
-                ctx.touch_upper();
+                let parent = final_path
+                    .parent()
+                    .ok_or_else(|| Error::Overlay(format!("bad upper path for {rel:?}")))?;
+                std::fs::create_dir_all(parent)?;
+                // P2-2：create_dir_all 可能已建祖先，先精确失效再拷贝。
+                ctx.touch_upper_path(rel);
+                let tmp = self.stage_copy_to_temp(&path, parent)?;
+                rename_tmp_into_place(&tmp, &final_path)?;
+                ctx.touch_upper_path(rel);
                 self.io.record_upper_write();
                 let mapped = self.mapped_or_same(&ctx, rel)?;
                 ctx.remove_whiteout(&mapped)?;
@@ -1281,7 +1374,8 @@ impl Overlay {
         match self.resolve_with(&ctx, rel)? {
             Resolution::Upper { .. } => {
                 std::fs::remove_file(&upper_path)?;
-                ctx.touch_upper();
+                // 单文件删除：精确失效（删除不产生新的正存在）。
+                ctx.touch_upper_path(rel);
                 let mapped = self.mapped_or_same(&ctx, rel)?;
                 if self.lower_has_file_or_dir(&mapped) {
                     ctx.add_whiteout(&mapped)?;
@@ -1291,6 +1385,7 @@ impl Overlay {
             Resolution::Directory { has_lower, has_upper } => {
                 if has_upper {
                     std::fs::remove_dir_all(&upper_path)?;
+                    // 目录级整树删除：整表失效。
                     ctx.touch_upper();
                 }
                 let mapped = self.mapped_or_same(&ctx, rel)?;
@@ -1310,7 +1405,10 @@ impl Overlay {
         }
     }
 
-    /// 重命名：文件级 = whiteout 源 + upper 搬移/copy-up。目录级（M12/B120100）
+    /// 重命名：文件级 = whiteout 源 + upper 搬移/copy-up。lower 源先经同目录
+    /// `.wtfs-tmp-c-*` 临时文件拷贝（`sync_all`）再原子替换目标，成功后才写
+    /// 源路径 whiteout——拷贝失败时旧目标与源路径完全不动，任意中途失败绝不
+    /// 在 upper 留下半截可见文件。目录级（M12/B120100）
     /// 默认返回 [`Error::CrossDevice`]（OverlayFS 未开 redirect_dir 的默认
     /// 行为，VFS 映射为 NTSTATUS `STATUS_NOT_SAME_DEVICE`；调用方按跨设备
     /// 语义退化为递归复制+删除）——仅 upper-only 目录（lower 无内容）可以
@@ -1353,25 +1451,40 @@ impl Overlay {
         match source {
             Resolution::Upper { path } | Resolution::Lower { path, .. } => {
                 let to_upper = self.upper_abs(to);
-                if let Some(parent) = to_upper.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                // P2-2：create_dir_all 可能已建祖先；覆盖删除成功但
-                // rename/copy 失败的出口也由此失效覆盖。
-                ctx.touch_upper();
+                let to_parent = to_upper
+                    .parent()
+                    .ok_or_else(|| Error::Overlay(format!("bad upper path for {to:?}")))?;
+                std::fs::create_dir_all(to_parent)?;
+                // P2-2：create_dir_all 可能已建祖先；先精确失效目标路径及其
+                // 祖先，覆盖后续所有错误出口。
+                ctx.touch_upper_path(to);
+                // lower 源：先完成临时文件拷贝（fsync 落盘），成功后才原子
+                // 替换目标——拷贝失败时旧目标与源路径完全不动，upper 零半截
+                // 可见文件。
+                let staged_tmp = if is_upper_src {
+                    None
+                } else {
+                    Some(self.stage_copy_to_temp(&path, to_parent)?)
+                };
                 if to_upper.symlink_metadata().is_ok() {
                     std::fs::remove_file(&to_upper)?;
-                    ctx.touch_upper();
+                    ctx.touch_upper_path(to);
                 }
-                if is_upper_src {
-                    std::fs::rename(&path, &to_upper)?;
-                } else {
-                    std::fs::copy(&path, &to_upper)?;
-                    // lower 经 rename 落 upper：内容与模板一致，mtime 归一到
-                    // epoch（best-effort），index 对齐不因改名破坏。
-                    normalize_template_identical_mtime(&to_upper, self.config.fixed_stat_epoch_ns);
+                match staged_tmp {
+                    Some(tmp) => {
+                        rename_tmp_into_place(&tmp, &to_upper)?;
+                        // lower 经 rename 落 upper：内容与模板一致，mtime 归一
+                        // 到 epoch（best-effort），index 对齐不因改名破坏。
+                        normalize_template_identical_mtime(
+                            &to_upper,
+                            self.config.fixed_stat_epoch_ns,
+                        );
+                    }
+                    None => {
+                        std::fs::rename(&path, &to_upper)?;
+                    }
                 }
-                ctx.touch_upper();
+                ctx.touch_upper_path(to);
                 if self.lower_has_file_or_dir(&mapped_from) {
                     ctx.add_whiteout(&mapped_from)?;
                 }
@@ -1385,13 +1498,13 @@ impl Overlay {
                         "directory rename {from:?} -> {to:?} spans overlay layers (EXDEV)"
                     )));
                 }
-                // upper-only 目录：纯物理改名，零标记。
+                // upper-only 目录：纯物理改名（整树搬迁），零标记；整表失效
+                // 负缓存（子树内任意路径都可能因此变为正存在）。
                 if has_upper {
                     let to_upper = self.upper_abs(to);
                     if let Some(parent) = to_upper.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    // P2-2：create_dir_all 可能已建祖先，先失效。
                     ctx.touch_upper();
                     std::fs::rename(self.upper_abs(from), &to_upper)?;
                     ctx.touch_upper();
@@ -2267,13 +2380,13 @@ mod tests {
     }
 
     /// 溢写路径物化：同卷 rename 消费溢写文件，恰好一次 fsync；
-    /// 溢写 + 模板一致 → 删除溢写、零 fsync。
+    /// 溢写 + 模板一致 → 删除溢写、零物化（锁前预 fsync 仍计数）。
     #[test]
     fn finish_staged_spill_renames_to_upper_and_discards_on_dedupe() {
         let fx = fixture(true);
         let of = make(&fx, true);
 
-        // 一致内容：溢写删除、零 fsync、零物化
+        // 一致内容：溢写删除、零物化（预 fsync 在元数据锁外完成并计数）
         let spill = fx.upper_dir.join(".wtfs-tmp-w-test-0");
         std::fs::write(&spill, BEE).unwrap();
         let (state, _) = of
@@ -2282,10 +2395,10 @@ mod tests {
         assert_eq!(state, DedupeState::Lower);
         assert!(!spill.exists(), "一致的溢写文件必须删除");
         assert!(!fx.upper_dir.join("b.txt").exists());
-        assert_eq!(of.io_stats().fsyncs(), 0);
+        assert_eq!(of.io_stats().fsyncs(), 1, "溢写预 fsync 在锁外计数");
         assert_eq!(of.io_stats().upper_writes(), 0);
 
-        // 不同内容：rename 到最终路径，恰好一次 fsync
+        // 不同内容：rename 到最终路径，锁前预 fsync 恰好一次
         let spill = fx.upper_dir.join(".wtfs-tmp-w-test-1");
         std::fs::write(&spill, b"spilled payload").unwrap();
         let (state, size) = of
@@ -2296,7 +2409,7 @@ mod tests {
         assert!(!spill.exists(), "溢写文件经 rename 消费");
         assert!(fx.upper_dir.join("new.txt").is_file());
         assert_eq!(of.read("new.txt").unwrap().as_deref(), Some(b"spilled payload".as_slice()));
-        assert_eq!(of.io_stats().fsyncs(), 1);
+        assert_eq!(of.io_stats().fsyncs(), 2, "预 fsync + 物化 fsync");
         assert_eq!(of.io_stats().upper_writes(), 1);
     }
 
@@ -2952,5 +3065,80 @@ mod tests {
         let st = of.stat("d").unwrap();
         assert!(st.is_some(), "upper parent dir must be visible after failed write");
         assert_eq!(st.unwrap().mode & 0o170000, 0o040000);
+    }
+
+    // ---- 原子 copy-up / 有界负缓存回归 ----
+
+    /// copy_up 经同目录临时文件原子替换：内容正确、可解析为 Upper，整棵
+    /// upper 零 `.wtfs-tmp*` 残留（成功路径临时文件必须经 rename 消费）。
+    #[test]
+    fn copy_up_materializes_atomically_without_temp_residue() {
+        let fx = fixture(true);
+        let of = make_ready(&fx);
+        let p = of.copy_up("a/2.txt").unwrap().unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), TWO);
+        assert!(fx.upper_dir.join("a/2.txt").is_file());
+        assert!(matches!(of.resolve("a/2.txt").unwrap(), Resolution::Upper { .. }));
+
+        let mut temp_names = Vec::new();
+        let mut stack = vec![fx.upper_dir.clone()];
+        while let Some(d) = stack.pop() {
+            for entry in std::fs::read_dir(&d).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    stack.push(entry.path());
+                } else if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                    temp_names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert!(temp_names.is_empty(), "copy_up 成功后零临时残留");
+    }
+
+    /// 负存在缓存有界：写入超过容量的条目后长度恒等于容量，最久未用条目
+    /// 先被逐出。
+    #[test]
+    fn upper_neg_cache_is_bounded() {
+        let fx = fixture(true);
+        let of = make_ready(&fx);
+        let mut neg = of.upper_neg.lock();
+        for i in 0..(UPPER_NEG_CACHE_CAP + 1_000) {
+            let _ = neg.put(format!("churn{i}.txt"), ());
+        }
+        assert_eq!(neg.len(), UPPER_NEG_CACHE_CAP, "超容必须逐出最久未用条目");
+        assert!(!neg.contains("churn0.txt"), "最久未用条目先逐出");
+        assert!(neg.contains(&format!("churn{}.txt", UPPER_NEG_CACHE_CAP + 999)));
+    }
+
+    /// 失效粒度：单文件写入/删除精确失效该路径及其祖先目录键（无关负条目
+    /// 保留）；目录级删除整表清空。
+    #[test]
+    fn upper_neg_precise_invalidation_for_file_ops_blanket_for_dir_removal() {
+        let fx = fixture(true);
+        let of = make_ready(&fx);
+        // 预热负缓存：d、d/x.txt、e.txt 均确证不存在。
+        assert!(of.stat("d").unwrap().is_none());
+        assert!(of.stat("d/x.txt").unwrap().is_none());
+        assert!(of.stat("e.txt").unwrap().is_none());
+        assert!(of.upper_neg.lock().contains("d"));
+        assert!(of.upper_neg.lock().contains("d/x.txt"));
+
+        // 单文件写入：精确失效 rel + 祖先，无关条目保留。
+        of.write("d/x.txt", b"payload").unwrap();
+        {
+            let neg = of.upper_neg.lock();
+            assert!(!neg.contains("d/x.txt"));
+            assert!(!neg.contains("d"), "新建文件的父目录已真实存在");
+            assert!(neg.contains("e.txt"), "无关负条目必须保留");
+        }
+        assert_eq!(of.read("d/x.txt").unwrap().as_deref(), Some(b"payload".as_slice()));
+
+        // 单文件删除：无关条目继续保留。
+        assert!(of.remove("d/x.txt").unwrap());
+        assert!(of.upper_neg.lock().contains("e.txt"));
+
+        // 目录级删除：整表清空。
+        of.write("d/y.txt", b"payload").unwrap();
+        assert!(of.remove("d").unwrap());
+        assert_eq!(of.upper_neg.lock().len(), 0, "目录级删除整表失效");
     }
 }

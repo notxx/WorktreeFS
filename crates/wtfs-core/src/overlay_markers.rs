@@ -98,7 +98,18 @@ impl MarkerStore {
         Ok(self.meta_root.join("redirect").join(view_to))
     }
 
-    /// 追加一条记录（单次 write_all；句柄懒打开、常驻）。
+    /// 打开（或复用）常驻追加句柄；meta 目录按需创建，I/O 失败向上传播
+    /// （不吞错、不 panic）。
+    fn open_log(&self) -> std::io::Result<std::fs::File> {
+        let path = self.log_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        OpenOptions::new().create(true).append(true).open(&path)
+    }
+
+    /// 追加一条记录（单次 write_all；句柄懒打开、常驻；懒打开的 I/O 失败
+    /// 经 [`crate::Result`] 向上传播）。
     fn append_record(&self, op: u8, rel: &str) -> Result<()> {
         validate_relative_path(rel)?;
         let mut buf = Vec::with_capacity(5 + rel.len());
@@ -107,17 +118,10 @@ impl MarkerStore {
         buf.push(op);
         buf.extend_from_slice(rel.as_bytes());
         let mut guard = self.log.lock().expect("markers.log lock poisoned");
-        let handle = guard.get_or_insert_with(|| -> std::fs::File {
-            let path = self.log_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .expect("markers.log must open")
-        });
+        let handle = match guard.as_mut() {
+            Some(handle) => handle,
+            None => guard.insert(self.open_log()?),
+        };
         handle.write_all(&buf)?;
         Ok(())
     }

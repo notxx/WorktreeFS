@@ -49,6 +49,13 @@ fn mount_with_piped_output_returns_while_daemon_keeps_serving() {
     let base = tempfile::tempdir().expect("tempdir");
     let repo = base.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
+    let git_init = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init", "-q"])
+        .status()
+        .expect("run git init");
+    assert!(git_init.success(), "git init must succeed");
     let pipe = format!(r"\\.\pipe\wtfs-stdio-test-{}", std::process::id());
 
     // caller：管道捕获 stdout/stderr（PowerShell/脚本场景的等价物）。
@@ -106,13 +113,22 @@ fn mount_with_piped_output_returns_while_daemon_keeps_serving() {
     let (ok, out) = run_wtfs(&["unmount", "--pipe", &pipe]);
     assert!(ok, "wtfs unmount failed: {out}");
     let mount_point = repo.join(".tower").join("worktrees");
+    let is_junction = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
-    while mount_point.exists() || run_wtfs(&["status", "--pipe", &pipe, "--json"]).0 {
+    while is_junction(&mount_point) || run_wtfs(&["status", "--pipe", &pipe, "--json"]).0 {
         assert!(
             Instant::now() < deadline,
-            "daemon/junction did not go away after unmount: junction exists={}",
-            mount_point.exists()
+            "daemon/junction did not go away after unmount: junction={}",
+            is_junction(&mount_point)
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+    assert!(
+        mount_point.is_dir() && !is_junction(&mount_point),
+        "restored mount point must be a real empty directory"
+    );
 }

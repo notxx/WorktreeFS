@@ -1,11 +1,19 @@
 //! git 命令执行辅助：模板创建/解析专用（crate 内部使用，不对外承诺稳定）。
 //!
 //! spec §6.2：模板 = 正常 checkout + `update-index --refresh` + index 快照；
-//! 本模块只封装子进程调用与少量 rev-parse/ls-files 解析。
+//! 本模块只封装子进程调用与少量 rev-parse/ls-files 解析。所有调用经
+//! [`crate::git_command`]（受控环境）并限时执行。
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::{Error, Result};
+
+/// 单条 git 命令上限：模板 checkout 可达数十秒，120s 覆盖大仓库冷构建。
+const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// SHA-1 十六进制宽度；sha256 仓库（64 位 oid）v1 不支持，显式拒绝。
+const SHA1_HEX_LEN: usize = 40;
 
 /// 一次 git 调用的结果；`stdout` 保留原始字节（`ls-files -z` 需要按字节切分）。
 pub(crate) struct GitOutput {
@@ -24,14 +32,16 @@ impl GitOutput {
     }
 }
 
-/// `git -C <repo> <args>`；git 不在 PATH 时报 [`Error::Template`]。
+/// `git -C <repo> <args>`；git 不在 PATH 或超时时报 [`Error::Template`]。
 pub(crate) fn run_git(repo: &Path, args: &[&str]) -> Result<GitOutput> {
-    let output = crate::hidden_command("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|e| Error::Template(format!("spawn git failed: {e}")))?;
+    let mut cmd = crate::git_command();
+    cmd.arg("-C").arg(repo).args(args);
+    let output = crate::run_command_with_timeout(&mut cmd, GIT_TIMEOUT).map_err(|e| {
+        Error::Template(format!(
+            "git {} failed: {e}",
+            args.first().unwrap_or(&"")
+        ))
+    })?;
     Ok(GitOutput {
         status: output.status.code(),
         stdout: output.stdout,
@@ -60,8 +70,13 @@ pub(crate) fn rev_parse_commit(repo: &Path, base_ref: &str) -> Result<String> {
     )?;
     require_ok(&out, "git rev-parse")?;
     let sha = out.stdout_lossy().trim().to_string();
-    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    let is_hex = sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_hex && sha.len() == SHA1_HEX_LEN {
         Ok(sha)
+    } else if is_hex && sha.len() == 64 {
+        Err(Error::Template(format!(
+            "sha256 object format unsupported (ref {base_ref} resolved to {sha})"
+        )))
     } else {
         Err(Error::Template(format!(
             "unexpected rev-parse output for {base_ref}: {sha:?}"

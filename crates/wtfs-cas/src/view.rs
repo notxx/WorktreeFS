@@ -33,9 +33,10 @@
 //!   重载 manifest 并剪枝失效 whiteout（新 manifest 已无该路径的标记）；
 //!   stat 不含 oid，刷新不动摇 index 对齐。
 //!
-//! upper 负存在缓存（M14 优化）未移植：MVP 每次解析一次真实探测
-//! （`symlink_metadata`）；M14 的收益主要在 B1 的逐回调探测序列，C 的
-//! 基准口径（stat 4,874 文件）不受影响，M18 按需移植。
+//! upper 负存在缓存（M14 同款）已移植：只缓存“不存在”，单文件写路径
+//! 精确失效相关键，目录级操作与 `refresh_head` 整体失效；upper 物理文件
+//! 存在性在解析中优先于祖先目录墓碑（opaque 重建目录内的新 upper 文件
+//! 立即可见）。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
@@ -86,7 +87,9 @@ impl CasViewConfig {
 #[derive(Debug, Clone)]
 pub enum CasResolution {
     NotFound,
-    /// 被 whiteout 隐藏且 upper/lower 均无文件形态（upper 目录重建除外）。
+    /// 被 whiteout 隐藏且 upper/lower 均无文件形态（upper 物理文件/目录
+    /// 存在时按 upper 优先，不返回本值——重建目录内的 upper 新文件不受
+    /// 祖先目录墓碑遮蔽）。
     Whiteout,
     /// upper 命中（文件）；`path` 为 upper 物理路径。
     Upper {
@@ -154,9 +157,9 @@ pub struct CasView {
     cat: Arc<CatFile>,
     cache: Arc<HydrationCache>,
     markers: MarkerLog,
-    /// upper 负存在缓存（M14 同款）：只缓存“不存在”，upper 任何变更整体
-    /// 失效。clean worktree 的 upper 几乎为空，`resolve` 每文件一次失败
-    /// NTFS 探测是 status 的主要差价。
+    /// upper 负存在缓存（M14 同款）：只缓存“不存在”。单文件写路径精确
+    /// 失效相关键；目录级操作与 `refresh_head` 整体失效。键恒为 manifest
+    /// 键的精确大小写（非 manifest 路径不缓存）。
     upper_neg: Mutex<HashSet<String>>,
     /// 每文件三态索引：启动时从 manifest + upper 扫描 + marker replay 构建；
     /// 运行时由写/删/rename 增量更新。一次 `HashMap` 查询替代
@@ -291,57 +294,78 @@ impl CasView {
         if !rel.is_empty() && is_temp_name(basename(rel)) {
             return Ok((CasResolution::NotFound, None));
         }
-        if !rel.is_empty() {
-            let cached = self.state.lock().get(rel).copied();
+        // manifest 已收录的路径归一到 git 原样大小写（markers/manifest/
+        // 负缓存均以 manifest 键为键）；upper 扫描键保持磁盘原样。
+        let canonical = self.manifest.canonical_path(rel);
+        let cas_key = canonical.as_deref().unwrap_or(rel);
+        if !cas_key.is_empty() {
+            let cached = {
+                let state = self.state.lock();
+                match state.get(rel).copied() {
+                    Some(s) => Some(s),
+                    None => canonical.as_deref().and_then(|k| state.get(k)).copied(),
+                }
+            };
             if let Some(state) = cached {
                 match state {
                     FileState::Lower => {
-                        if self.markers.blocks(rel) {
+                        if self.markers.blocks(cas_key) {
                             return Ok((CasResolution::Whiteout, None));
                         }
                         return Ok((CasResolution::CasFile, None));
                     }
                     FileState::Upper => {
-                        if self.markers.blocks(rel) {
+                        let path = self.upper_abs(cas_key);
+                        match self.probe_upper(cas_key) {
+                            // upper 物理文件存在即优先：祖先目录墓碑
+                            // （opaque 重建）只遮蔽 manifest 下层，绝不
+                            // 遮蔽重建目录内的 upper 新文件；自身墓碑在
+                            // 创建/写入时已被 `markers.remove` 清除。
+                            Some(md) if !md.is_dir() => {
+                                return Ok((CasResolution::Upper { path }, Some(md)));
+                            }
+                            // 目录形态/探测竞态：回落通用推导。
+                            _ => {}
+                        }
+                        if self.markers.blocks(cas_key) {
                             return Ok((CasResolution::Whiteout, None));
                         }
-                        let path = self.upper_abs(rel);
-                        if let Some(md) = self.probe_upper(rel) {
-                            return Ok((CasResolution::Upper { path }, Some(md)));
-                        }
-                        // 状态说 Upper 但探测不到（竞态）：回落通用推导。
+                        // 状态说 Upper 但探测不到：回落通用推导。
                     }
                     FileState::Deleted => return Ok((CasResolution::Whiteout, None)),
                 }
             }
         }
-        let upper_path = self.upper_abs(rel);
-        let upper_md = self.probe_upper(rel);
+        let upper_path = self.upper_abs(cas_key);
+        let upper_md = self.probe_upper(cas_key);
         let upper_is_file = upper_md.as_ref().is_some_and(|md| !md.is_dir());
         let upper_is_dir = upper_md.as_ref().is_some_and(|md| md.is_dir());
         if upper_is_file {
             return Ok((CasResolution::Upper { path: upper_path }, upper_md));
         }
-        if !rel.is_empty() && self.markers.blocks(rel) {
-            // upper 文件已查无；upper 目录可能已重建（opaque 语义：只显示
-            // upper 内容，manifest 子树继续隐藏）。
+        if upper_is_dir && !cas_key.is_empty() {
+            // upper 目录物理存在：遮蔽 manifest 同名文件与下层内容
+            // （目录/文件互转一致性 + opaque 语义）。
             return Ok((
-                if upper_is_dir {
-                    CasResolution::Directory {
-                        has_cas: false,
-                        has_upper: true,
-                    }
-                } else {
-                    CasResolution::Whiteout
+                CasResolution::Directory {
+                    has_cas: false,
+                    has_upper: true,
                 },
                 upper_md,
             ));
         }
-        if self.manifest.file(rel).is_some() {
+        if !cas_key.is_empty() && self.markers.blocks(cas_key) {
+            // upper 文件已查无；upper 目录可能已重建（opaque 语义：只显示
+            // upper 内容，manifest 子树继续隐藏）。
+            return Ok((CasResolution::Whiteout, upper_md));
+        }
+        if self.manifest.file(cas_key).is_some() {
             return Ok((CasResolution::CasFile, upper_md));
         }
-        let has_cas = rel.is_empty() || self.manifest.has_dir(rel);
-        if has_cas || upper_is_dir {
+        let has_cas = cas_key.is_empty()
+            || self.manifest.has_dir(cas_key)
+            || self.manifest.canonical_dir(cas_key).is_some();
+        if has_cas {
             return Ok((
                 CasResolution::Directory {
                     has_cas,
@@ -385,6 +409,23 @@ impl CasView {
         self.upper_neg.lock().clear();
     }
 
+    /// 单文件 upper 变更后精确失效该路径的负缓存（目录级操作与
+    /// `refresh_head` 仍走 [`Self::invalidate_upper`] 整表清空）。
+    fn invalidate_upper_path(&self, rel: &str) {
+        self.upper_neg.lock().remove(rel);
+    }
+
+    /// 目录路径的 manifest 规范形：精确命中保持原样，未命中时按大小写
+    /// 不敏感回退（Windows 视图）；根恒为空串。
+    fn canonical_dir_rel(&self, dir_rel: &str) -> String {
+        if dir_rel.is_empty() || self.manifest.has_dir(dir_rel) {
+            return dir_rel.to_string();
+        }
+        self.manifest
+            .canonical_dir(dir_rel)
+            .unwrap_or_else(|| dir_rel.to_string())
+    }
+
     fn set_file_state(&self, rel: &str, state: FileState) {
         self.state.lock().insert(rel.to_string(), state);
     }
@@ -401,11 +442,18 @@ impl CasView {
     }
 
     /// upper 直接变更后的状态修正（VFS 侧 create/write/truncate 等无 CAS
-    /// 返回值时调用）：按真实 upper 形态更新三态索引。
+    /// 返回值时调用）：路径先归一到 manifest 键（三态索引与负缓存均以
+    /// manifest 键为键），按真实 upper 形态更新索引，负缓存精确失效该
+    /// 路径。
     pub fn note_upper_mutation(&self, rel: &str) {
         if rel.is_empty() {
             return;
         }
+        let rel = self
+            .manifest
+            .canonical_path(rel)
+            .unwrap_or_else(|| rel.to_string());
+        let rel = rel.as_str();
         match std::fs::symlink_metadata(self.upper_abs(rel)) {
             Ok(md) if !md.is_dir() => self.set_file_state(rel, FileState::Upper),
             Ok(_) => self.remove_file_state(rel),
@@ -414,7 +462,7 @@ impl CasView {
             }
             Err(_) => self.remove_file_state(rel),
         }
-        self.invalidate_upper();
+        self.invalidate_upper_path(rel);
     }
 
     // ---- stat ----
@@ -425,6 +473,8 @@ impl CasView {
         if !rel.is_empty() && is_temp_name(basename(rel)) {
             return Ok(None);
         }
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
         let vs = u64::from(self.config.volume_serial);
         let epoch = self.config.fixed_stat_epoch_ns;
         let (resolution, upper_md) = self.resolve_with_md(rel)?;
@@ -490,16 +540,26 @@ impl CasView {
     /// 目录合并枚举：manifest 子项索引 + upper 真实 readdir，按名字序、
     /// upper 覆盖 manifest；临时文件不可见。目录自身被 whiteout 时只出
     /// upper 内容（opaque 语义）。upper 目录不存在（manifest-only 目录，
-    /// 干净视图常态）不报错。
+    /// 干净视图常态）不报错。目录路径先按 manifest 规范形归一（大小写
+    /// 不敏感回退）；upper 同名普通文件遮蔽 manifest 目录时报错。
     pub fn list(&self, dir_rel: &str) -> Result<Vec<CasDirEntry>> {
         validate_rel_or_root(dir_rel)?;
+        let dir = self.canonical_dir_rel(dir_rel);
+        if !dir.is_empty()
+            && self.probe_upper(&dir).is_some_and(|md| !md.is_dir())
+            && self.manifest.has_dir(&dir)
+        {
+            return Err(Error::Cas(format!(
+                "list {dir_rel:?}: upper file shadows manifest directory"
+            )));
+        }
         let mut names: BTreeMap<String, EntryKind> = BTreeMap::new();
 
         // manifest 侧：目录被 whiteout 阻塞（自身或祖先）时整侧跳过。
-        if !self.markers.blocks(dir_rel) {
-            if let Some(entries) = self.manifest.children_of(dir_rel) {
+        if !self.markers.blocks(&dir) {
+            if let Some(entries) = self.manifest.children_of(&dir) {
                 for (name, kind) in entries {
-                    let child = join_rel(dir_rel, name);
+                    let child = join_rel(&dir, name);
                     // 子项路径自身/祖先被删 → 隐藏（与 stat 的阻塞口径一致）。
                     if self.markers.blocks(&child) {
                         continue;
@@ -510,7 +570,7 @@ impl CasView {
         }
 
         // upper 侧：真实目录，覆盖/补充 manifest。
-        if let Ok(rd) = std::fs::read_dir(self.upper_abs(dir_rel)) {
+        if let Ok(rd) = std::fs::read_dir(self.upper_abs(&dir)) {
             for entry in rd.flatten() {
                 let os_name = entry.file_name();
                 let Some(name) = os_name.to_str() else {
@@ -532,7 +592,7 @@ impl CasView {
         Ok(names
             .into_iter()
             .map(|(name, kind)| CasDirEntry {
-                rel: join_rel(dir_rel, &name),
+                rel: join_rel(&dir, &name),
                 name,
                 kind,
             })
@@ -545,14 +605,23 @@ impl CasView {
     /// 返回按名字排序的 (name, stat)。
     pub fn list_stat(&self, dir_rel: &str) -> Result<Vec<(String, CasStat)>> {
         validate_rel_or_root(dir_rel)?;
+        let dir = self.canonical_dir_rel(dir_rel);
+        if !dir.is_empty()
+            && self.probe_upper(&dir).is_some_and(|md| !md.is_dir())
+            && self.manifest.has_dir(&dir)
+        {
+            return Err(Error::Cas(format!(
+                "list_stat {dir_rel:?}: upper file shadows manifest directory"
+            )));
+        }
         let vs = u64::from(self.config.volume_serial);
         let epoch = self.config.fixed_stat_epoch_ns;
         let mut stats: BTreeMap<String, CasStat> = BTreeMap::new();
 
-        if !self.markers.blocks(dir_rel) {
-            if let Some(entries) = self.manifest.children_of(dir_rel) {
+        if !self.markers.blocks(&dir) {
+            if let Some(entries) = self.manifest.children_of(&dir) {
                 for (name, kind) in entries {
-                    let child = join_rel(dir_rel, name);
+                    let child = join_rel(&dir, name);
                     if self.markers.blocks(&child) {
                         continue;
                     }
@@ -584,7 +653,7 @@ impl CasView {
             }
         }
 
-        let Ok(rd) = std::fs::read_dir(self.upper_abs(dir_rel)) else {
+        let Ok(rd) = std::fs::read_dir(self.upper_abs(&dir)) else {
             return Ok(stats.into_iter().collect());
         };
         for entry in rd {
@@ -597,7 +666,7 @@ impl CasView {
             if is_temp_name(name) {
                 continue;
             }
-            let view_child = join_rel(dir_rel, name);
+            let view_child = join_rel(&dir, name);
             let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let md = entry.metadata()?;
             let st = if is_dir {
@@ -611,11 +680,12 @@ impl CasView {
                     ctime_ns: mtime,
                 }
             } else {
-                let mode = match self.manifest.file(&view_child) {
-                    Some(f) if f.mode & 0o111 != 0 => 0o100755,
-                    Some(_) => MODE_REGULAR,
-                    None => MODE_REGULAR,
-                };
+                let exec = self
+                    .manifest
+                    .canonical_path(&view_child)
+                    .and_then(|c| self.manifest.file(&c))
+                    .is_some_and(|f| f.mode & 0o111 != 0);
+                let mode = if exec { 0o100755 } else { MODE_REGULAR };
                 let mtime = metadata_mtime_ns(&md);
                 CasStat {
                     dev: vs,
@@ -641,6 +711,8 @@ impl CasView {
         if !rel.is_empty() && is_temp_name(basename(rel)) {
             return Ok(None);
         }
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
         match self.resolve(rel)? {
             CasResolution::Upper { path } => Ok(Some(path)),
             CasResolution::CasFile => {
@@ -670,7 +742,9 @@ impl CasView {
     /// 值，index 对齐不被 copy-up 打破；真实修改会自然刷新真实 mtime。
     pub fn copy_up(&self, rel: &str) -> Result<Option<PathBuf>> {
         validate_relative_path(rel)?;
-        self.invalidate_upper();
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
+        self.invalidate_upper_path(rel);
         match self.resolve(rel)? {
             CasResolution::Upper { path } => {
                 self.set_file_state(rel, FileState::Upper);
@@ -709,7 +783,9 @@ impl CasView {
         reader: &mut impl std::io::Read,
     ) -> Result<WriteOutcome> {
         self.validate_write_rel(rel)?;
-        self.invalidate_upper();
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
+        self.invalidate_upper_path(rel);
         let final_path = self.upper_abs(rel);
         let parent = self.upper_parent(&final_path)?;
         std::fs::create_dir_all(parent)?;
@@ -771,7 +847,9 @@ impl CasView {
         source: StagedSource<'_>,
     ) -> Result<WriteOutcome> {
         self.validate_write_rel(rel)?;
-        self.invalidate_upper();
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
+        self.invalidate_upper_path(rel);
         let final_path = self.upper_abs(rel);
         let oid = match &source {
             StagedSource::Memory(bytes) => {
@@ -840,6 +918,8 @@ impl CasView {
     /// 由后续写终裁或 cleanup 的零写终裁保证）。其余状态已可解析，no-op。
     pub fn prepare_created_file(&mut self, rel: &str) -> Result<()> {
         validate_relative_path(rel)?;
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
         match self.resolve(rel)? {
             CasResolution::Whiteout => {
                 self.markers.remove(rel)?;
@@ -848,6 +928,7 @@ impl CasView {
                 } else {
                     self.remove_file_state(rel);
                 }
+                self.invalidate_upper_path(rel);
             }
             CasResolution::NotFound => {
                 let path = self.upper_abs(rel);
@@ -856,6 +937,7 @@ impl CasView {
                 }
                 std::fs::File::create(&path)?;
                 self.set_file_state(rel, FileState::Upper);
+                self.invalidate_upper_path(rel);
             }
             _ => {}
         }
@@ -863,9 +945,11 @@ impl CasView {
     }
 
     /// 重命名（M12 语义）：文件级 = upper 搬移/hydrate 复制 + whiteout 源 +
-    /// 撤销目标标记（POSIX 覆盖语义：目标是文件则先删）。目录级对齐
-    /// M12/B120100：manifest 有内容的目录默认 EXDEV（调用方按跨设备语义
-    /// 退化），仅 upper-only 目录纯物理改名、零标记。
+    /// 撤销目标标记（POSIX 覆盖语义：目标是文件则先删）；仅大小写不同的
+    /// 目标在 NTFS 上与源是同一物理文件，upper 文件经同目录临时名两步
+    /// 改名，严禁先删目标（等于删源，H1）。目录级对齐 M12/B120100：
+    /// manifest 有内容的目录默认 EXDEV（调用方按跨设备语义退化），仅
+    /// upper-only 目录纯物理改名、零标记。
     pub fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         validate_relative_path(from)?;
         validate_relative_path(to)?;
@@ -880,7 +964,6 @@ impl CasView {
             .canonical_path(to)
             .unwrap_or_else(|| to.to_string());
         let (from, to) = (from.as_str(), to.as_str());
-        self.invalidate_upper();
         if from == to {
             return Ok(());
         }
@@ -893,7 +976,16 @@ impl CasView {
         if matches!(source, CasResolution::NotFound | CasResolution::Whiteout) {
             return Err(Error::NotFound(from.to_string()));
         }
+        // H1：仅大小写不同的目标——upper 文件走两步改名；manifest/目录
+        // 命中在 canonical 归一后已坍缩为 no-op，或走下方目录分支
+        // （Windows 支持同目录仅大小写改名，无需删目标）。
+        if from.eq_ignore_ascii_case(to) {
+            if let CasResolution::Upper { path } = &source {
+                return self.rename_upper_case_only(from, to, path);
+            }
+        }
         if let CasResolution::Directory { has_cas, has_upper } = source {
+            self.invalidate_upper();
             if has_cas || self.manifest.has_file_or_dir(from) {
                 return Err(Error::CrossDevice(format!(
                     "directory rename {from:?} -> {to:?} spans overlay layers (EXDEV)"
@@ -906,6 +998,7 @@ impl CasView {
                 }
                 std::fs::rename(self.upper_abs(from), &to_upper)?;
             }
+            self.migrate_subtree_state(from, to);
             self.markers.remove(to)?;
             return Ok(());
         }
@@ -914,6 +1007,8 @@ impl CasView {
                 "rename target {to:?} is an existing directory"
             )));
         }
+        self.invalidate_upper_path(from);
+        self.invalidate_upper_path(to);
         let to_upper = self.upper_abs(to);
         if let Some(parent) = to_upper.parent() {
             std::fs::create_dir_all(parent)?;
@@ -926,11 +1021,20 @@ impl CasView {
                 std::fs::rename(&path, &to_upper)?;
             }
             // lower（manifest）经改名落 upper：内容与 manifest 一致，mtime
-            // 归一到固定纪元，index 对齐不因改名破坏。
+            // 归一到固定纪元，index 对齐不因改名破坏。拷贝先落同目录临时
+            // 文件再原子改名（中途崩溃不留半截目标文件）。
             CasResolution::CasFile => {
                 let f = self.manifest.file(from).expect("resolve confirmed manifest hit");
                 let cached = self.cache.ensure(&self.cat, &f.oid, f.size)?;
-                std::fs::copy(&cached, &to_upper)?;
+                let tmp = self.temp_path(self.upper_parent(&to_upper)?);
+                if let Err(e) = std::fs::copy(&cached, &tmp) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
+                if let Err(e) = std::fs::rename(&tmp, &to_upper) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.into());
+                }
                 normalize_manifest_identical_mtime(&to_upper, self.config.fixed_stat_epoch_ns);
             }
             _ => unreachable!("checked above"),
@@ -966,6 +1070,57 @@ impl CasView {
         Ok(())
     }
 
+    /// H1 修复路径：upper-only 文件的仅大小写改名。NTFS 下 `from`/`to`
+    /// 指向同一物理文件，直接删目标再改名会先销毁源；经同目录临时名
+    /// 两步改名，失败时尽力回滚第一步。三态索引同步迁移（移除旧键
+    /// `from`，插入 `to -> Upper`）。
+    fn rename_upper_case_only(
+        &mut self,
+        from: &str,
+        to: &str,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        let to_upper = self.upper_abs(to);
+        let tmp = self.upper_parent(path)?.join(format!(
+            "{TEMP_PREFIX}-ren-{}-{}",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::rename(path, &tmp)?;
+        if let Err(e) = std::fs::rename(&tmp, &to_upper) {
+            let _ = std::fs::rename(&tmp, path);
+            return Err(e.into());
+        }
+        {
+            let mut state = self.state.lock();
+            state.remove(from);
+            state.insert(to.to_string(), FileState::Upper);
+        }
+        self.invalidate_upper_path(to);
+        self.markers.remove(to)?;
+        Ok(())
+    }
+
+    /// upper-only 目录改名后同步迁移三态索引中以 `from/` 开头的子项键。
+    fn migrate_subtree_state(&self, from: &str, to: &str) {
+        let prefix = format!("{from}/");
+        let mut state = self.state.lock();
+        let moved: Vec<(String, FileState)> = state
+            .iter()
+            .filter_map(|(p, s)| {
+                p.strip_prefix(prefix.as_str())
+                    .map(|rest| (format!("{to}/{rest}"), *s))
+            })
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        state.retain(|p, _| !p.starts_with(&prefix));
+        for (p, s) in moved {
+            state.insert(p, s);
+        }
+    }
+
     /// HEAD 前进（commit 等）后重载 manifest（M18 刷新）：返回 `true` =
     /// manifest 已重载。失效 whiteout 剪枝：新 manifest 已无该路径的标记
     /// 一并移除（已提交的删除不再需要隐藏）；新 manifest 仍有该路径的
@@ -984,9 +1139,8 @@ impl CasView {
             .filter(|p| !manifest.has_file_or_dir(p))
             .cloned()
             .collect();
-        for p in stale {
-            self.markers.remove(&p)?;
-        }
+        // 先替换 manifest 与三态索引，再落盘剪枝标记——窗口期内视图以
+        // 新 HEAD 为准，不会出现旧 manifest + 已剪枝标记的错配。
         self.manifest = manifest;
         let state = build_file_state(
             &self.config.upper_root,
@@ -994,6 +1148,10 @@ impl CasView {
             self.markers.whites(),
         );
         *self.state.lock() = state;
+        for p in &stale {
+            self.markers.remove(p)?;
+            self.state.lock().remove(p);
+        }
         self.invalidate_upper();
         Ok(true)
     }
@@ -1040,11 +1198,13 @@ impl CasView {
     /// whiteout。纯 manifest 删除零 upper 文件操作、零对象读取（不 hydrate）。
     pub fn remove(&mut self, rel: &str) -> Result<bool> {
         validate_relative_path(rel)?;
-        self.invalidate_upper();
+        let canonical = self.manifest.canonical_path(rel);
+        let rel = canonical.as_deref().unwrap_or(rel);
         let upper_path = self.upper_abs(rel);
         match self.resolve(rel)? {
             CasResolution::Upper { .. } => {
                 std::fs::remove_file(&upper_path)?;
+                self.invalidate_upper_path(rel);
                 if self.manifest.file(rel).is_some() {
                     self.markers.add(rel)?;
                     self.set_file_state(rel, FileState::Deleted);
@@ -1061,6 +1221,7 @@ impl CasView {
                 if has_cas || self.manifest.has_file_or_dir(rel) {
                     self.markers.add(rel)?;
                 }
+                self.invalidate_upper();
                 Ok(true)
             }
             CasResolution::CasFile => {

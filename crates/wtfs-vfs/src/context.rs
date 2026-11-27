@@ -21,7 +21,9 @@
 //!   时经 [`wtfs_core::Overlay::finish_staged`] 直接终裁（M9/B090100 零拷贝：
 //!   一致 → 丢弃暂存回落 lower，零 upper 文件、零 fsync、零临时副本；不同 →
 //!   溢写同卷改名 / 内存经临时文件原子改名 upper，恰好一次 fsync）。判定
-//!   逻辑全部复用 M2 合并实现（含祖先 whiteout 守护）。
+//!   逻辑全部复用 M2 合并实现（含祖先 whiteout 守护）。暂存句柄 flush
+//!   终裁后继续写：句柄记忆 `flushed_once`，后续写状态走就地打开（在
+//!   已终裁内容上追加/覆写），不重建空暂存把前段内容截没。
 //! * `Ready`（worker 编辑流）：首次写 copy-up 后直接对 upper 物理 pwrite
 //!   （POSIX 可见性）；cleanup 时同样 post-hoc 经 `write_from` 比对回收。
 //! * 覆写打开语义（B060100）：`CREATE_ALWAYS`/`TRUNCATE_EXISTING` 有两条
@@ -44,10 +46,15 @@
 //!   "unable to stat just-written file"；零写入 close 再经
 //!   [`wtfs_core::Overlay::finish_staged`] 补终裁（NT 语义 = 文件存在
 //!   EOF 0；一致空 blob 回落 lower，零 upper/零 fsync）。
-//! * 任何一步失败保留 upper 已写内容（正确性优先，spec §6.3.6）。
+//! * mmap 等旁路写入：cleanup 携带 `FspCleanupSetLastWriteTime` 且非
+//!   delete 时，upper 物理文件存在则刷新真实 mtime（stat 推导口径保持
+//!   与真实修改一致）。
+//! * 任何一步失败保留 upper 已写内容（正确性优先，spec §6.3.6）；暂存
+//!   终裁失败时溢写内容原样保留到 upper，保底不丢用户数据。
 //!
 //! 并发：回调以 `&self` 并发进入（FineGuard 多线程）；文件级状态在
-//! [`FileContext`] 内用 `Mutex` 串行化；overlay 元数据由 core 的
+//! [`FileContext`] 内用 `parking_lot::Mutex` 串行化（无毒锁——错误路径
+//! 不会让 cleanup/Drop 丢数据或泄漏溢写文件）；overlay 元数据由 core 的
 //! SQLite/锁保护。同一路径多句柄并发写不在 M0 保证范围（checkout 是
 //! 顺序逐文件写）。
 
@@ -55,10 +62,10 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
+use parking_lot::{Mutex, MutexGuard};
 use wtfs_core::{FileAttributes, Stat, profiling::{Metric, Span}};
 use winfsp::FspError;
 use winfsp::filesystem::{
@@ -154,6 +161,18 @@ impl WtfsContext {
             self.notify.push(&mount_path(worktree, ""), FILE_ACTION_MODIFIED);
         }
     }
+
+    /// 挂载根的 stat（固定目录值；dev = 配置的卷序列号）。
+    fn mount_root_stat(&self) -> Stat {
+        Stat {
+            dev: u64::from(self.registry.config().volume_serial),
+            ino: MOUNT_ROOT_INO,
+            mode: 0o040755,
+            size: 0,
+            mtime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
+            ctime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
+        }
+    }
 }
 
 /// 打开句柄的写状态。
@@ -180,11 +199,14 @@ struct Spill {
 
 /// 打开的文件/目录句柄（WinFSP FileContext）。
 pub struct FileContext {
+    /// 所属挂载的注册表（句柄计数/活跃跟踪；挂载根句柄同样入账）。
+    registry: Option<Arc<VfsRegistry>>,
     /// worktree 名；`None` = 挂载根。
     route_name: Option<String>,
     backend: Option<ViewBackend>,
-    /// 视图内相对路径（挂载根/worktree 根为 `""`）。
-    rel: String,
+    /// 视图内相对路径（挂载根/worktree 根为 `""`）；持句柄 rename 成功后
+    /// 同步更新到新路径，后续读写下落在新名上。
+    rel: Mutex<String>,
     is_dir: bool,
     dir_buffer: DirBuffer,
     write: Mutex<Option<WriteState>>,
@@ -197,14 +219,26 @@ pub struct FileContext {
     /// O_CREAT|O_EXCL 零字节 blob 路径依赖此兜底）；delete-on-close 时
     /// 撤销 create 当场留下的占位/whiteout 撤销（B100100 R2）。
     created_new: AtomicBool,
+    /// flush 已终裁过暂存：同句柄续写走已终裁内容的就地打开
+    /// （ensure_write_state 分支），不得重建 size = 0 的空暂存。
+    flushed_once: AtomicBool,
+    /// [`VfsRegistry::on_handle_open`] 已入账标志（Drop 幂等出账防双减）。
+    handle_counted: AtomicBool,
 }
 
 impl Drop for FileContext {
     fn drop(&mut self) {
         // best-effort：句柄异常路径下清理溢写文件（正常流程 cleanup 已终裁）。
-        if let Ok(mut slot) = self.write.try_lock() {
+        // parking_lot 无毒锁：异常路径不会让这里静默丢数据。
+        if let Some(mut slot) = self.write.try_lock() {
             if let Some(WriteState::Staged(staged)) = slot.take() {
                 discard_staged(staged);
+            }
+        }
+        // 句柄计数出账（幂等标志防双减）。
+        if self.handle_counted.swap(false, Ordering::SeqCst) {
+            if let Some(registry) = &self.registry {
+                registry.on_handle_close();
             }
         }
     }
@@ -218,31 +252,59 @@ fn discard_staged(staged: StagedWrite) {
 }
 
 impl FileContext {
-    fn dir(route_name: Option<String>, backend: Option<ViewBackend>, rel: String) -> Self {
-        Self {
+    fn dir(
+        registry: Option<Arc<VfsRegistry>>,
+        route_name: Option<String>,
+        backend: Option<ViewBackend>,
+        rel: String,
+    ) -> Self {
+        let ctx = Self {
+            registry,
             route_name,
             backend,
-            rel,
+            rel: Mutex::new(rel),
             is_dir: true,
             dir_buffer: DirBuffer::new(),
             write: Mutex::new(None),
             delete_pending: AtomicBool::new(false),
             truncate_open: AtomicBool::new(false),
             created_new: AtomicBool::new(false),
-        }
+            flushed_once: AtomicBool::new(false),
+            handle_counted: AtomicBool::new(false),
+        };
+        ctx.count_handle_open();
+        ctx
     }
 
-    fn file(route_name: Option<String>, backend: ViewBackend, rel: String) -> Self {
-        Self {
+    fn file(
+        registry: Option<Arc<VfsRegistry>>,
+        route_name: Option<String>,
+        backend: ViewBackend,
+        rel: String,
+    ) -> Self {
+        let ctx = Self {
+            registry,
             route_name,
             backend: Some(backend),
-            rel,
+            rel: Mutex::new(rel),
             is_dir: false,
             dir_buffer: DirBuffer::new(),
             write: Mutex::new(None),
             delete_pending: AtomicBool::new(false),
             truncate_open: AtomicBool::new(false),
             created_new: AtomicBool::new(false),
+            flushed_once: AtomicBool::new(false),
+            handle_counted: AtomicBool::new(false),
+        };
+        ctx.count_handle_open();
+        ctx
+    }
+
+    /// 句柄计数入账（创建路径统一入口；Drop 按幂等标志出账）。
+    fn count_handle_open(&self) {
+        if let Some(registry) = &self.registry {
+            registry.on_handle_open();
+            self.handle_counted.store(true, Ordering::SeqCst);
         }
     }
 
@@ -268,7 +330,7 @@ impl FileContext {
     /// （CREATE_ALWAYS 打开即清空，物理收缩随首次写/cleanup 落地）。
     fn current_eof(&self) -> Result<u64, FspError> {
         {
-            let slot = self.write.lock().map_err(|_| err_invalid_parameter())?;
+            let slot = self.write.lock();
             match slot.as_ref() {
                 Some(WriteState::Staged(staged)) => return Ok(staged.size),
                 Some(WriteState::InPlace { size, .. }) => return Ok(*size),
@@ -280,19 +342,24 @@ impl FileContext {
         }
         let backend = self.backend.as_ref().ok_or_else(err_access_denied)?;
         Ok(backend
-            .stat(&self.rel)
+            .stat(&self.rel.lock())
             .map_err(fsp_err)?
             .map(|st| st.size)
             .unwrap_or(0))
     }
 
     /// 首次写操作时建立写状态（spec §6.5 copy-up / §16.2 暂存策略）。
-    fn ensure_write_state(&self) -> Result<std::sync::MutexGuard<'_, Option<WriteState>>, FspError> {
+    ///
+    /// flush 已终裁过暂存的句柄（`flushed_once`）不再重建空暂存：在已终裁
+    /// 内容上以就地写打开（upper 命中直开；一致内容被回收回 lower 时
+    /// copy-up 物化等价内容），前段内容得以保留。
+    fn ensure_write_state(&self) -> Result<MutexGuard<'_, Option<WriteState>>, FspError> {
         let backend = self.backend.as_ref().ok_or_else(err_access_denied)?;
-        let mut slot = self.write.lock().map_err(|_| err_invalid_parameter())?;
+        let mut slot = self.write.lock();
         if slot.is_none() {
-            let rel = self.rel.as_str();
-            let initializing = backend.is_initializing().map_err(fsp_err)?;
+            let rel = self.rel.lock().clone();
+            let flushed = self.flushed_once.load(Ordering::SeqCst);
+            let initializing = !flushed && backend.is_initializing().map_err(fsp_err)?;
             *slot = Some(if initializing {
                 // 暂存写从空内容开始：覆写打开语义天然成立（终裁整段替换）。
                 WriteState::Staged(StagedWrite {
@@ -303,11 +370,12 @@ impl FileContext {
                     hasher_valid: true,
                 })
             } else {
-                // 覆写类 disposition（CREATE_ALWAYS 等，B060100）：EOF 收缩到
+                // 就地打开（flush 后续写 / ready 编辑流共用）：upper 优先；
+                // 覆写类 disposition（CREATE_ALWAYS 等，B060100）EOF 收缩到
                 // 新内容——upper 直接清空；lower 跳过 copy-up（内容将被整体
                 // 替换），终裁 write_from 的 dedupe 比对语义不变。
                 let truncate = self.truncate_open.load(Ordering::SeqCst);
-                match backend.resolve(rel).map_err(fsp_err)? {
+                match backend.resolve(&rel).map_err(fsp_err)? {
                     ViewResolution::Upper { path } => {
                         let mut size = std::fs::metadata(&path).map_err(FspError::from)?.len();
                         let mut file = open_rw(&path)?;
@@ -319,13 +387,13 @@ impl FileContext {
                         WriteState::InPlace { file, size }
                     }
                     ViewResolution::Lower if truncate => {
-                        Self::open_fresh_upper(backend, rel)?
+                        Self::open_fresh_upper(backend, &rel)?
                     }
                     ViewResolution::Lower => {
                         // copy-up（B1：模板复制 / C：manifest hydrate）；被
                         // 祖先 whiteout 挡住（P1-1）时按新文件落 upper。
-                        let copied = backend.copy_up(rel).map_err(fsp_err)?;
-                        let path = copied.unwrap_or_else(|| backend.upper_abs(rel));
+                        let copied = backend.copy_up(&rel).map_err(fsp_err)?;
+                        let path = copied.unwrap_or_else(|| backend.upper_abs(&rel));
                         let size = std::fs::metadata(&path)
                             .map(|m| m.len())
                             .unwrap_or(0);
@@ -334,15 +402,18 @@ impl FileContext {
                         // remove 已记 whiteout，不再触碰缓存）时，本次
                         // open_rw_create 仍是 upper 物理创建——必须失效负缓存，
                         // 防并发竞态留下持久陈旧负条目。重复失效无害。
-                        backend.note_upper_mutation(rel);
+                        backend.note_upper_mutation(&rel);
                         WriteState::InPlace { file, size }
                     }
                     ViewResolution::Whiteout | ViewResolution::NotFound => {
-                        Self::open_fresh_upper(backend, rel)?
+                        Self::open_fresh_upper(backend, &rel)?
                     }
                     ViewResolution::Directory => return Err(err_is_directory()),
                 }
             });
+            // 覆写截断语义已在写状态建立时落地；清标记，防已写过且已终裁的
+            // 句柄在 cleanup 零写入兜底中被空内容覆写。
+            self.truncate_open.store(false, Ordering::SeqCst);
         }
         Ok(slot)
     }
@@ -378,23 +449,29 @@ impl FileContext {
             // 乱序写后哈希失效：与 B1 的 `.ok()` 降级口径一致（投影按不匹配）。
             None
         };
-        backend.projected_staged_stat(&self.rel, staged.size, hash).map_err(fsp_err)
+        backend
+            .projected_staged_stat(&self.rel.lock(), staged.size, hash)
+            .map_err(fsp_err)
     }
 
     /// cleanup/flush 终裁：暂存内容经 [`ViewBackend::finish_staged`] 判定
     /// dedupe（M9/B090100 零拷贝：一致 → 丢弃暂存回落 lower，零 upper/零
     /// fsync；不同/新 → 溢写改名 / 内存直写 upper + 恰好一次 fsync）；
     /// 就地写（ready 编辑流）保持 [`ViewBackend::write_from`] post-hoc 比对。
-    /// 失败时保留 upper 已写内容（全量 copy 兜底）。
+    /// 失败时保留 upper 已写内容（全量 copy 兜底）。暂存被终裁后置
+    /// `flushed_once`，同句柄续写不再重建空暂存。
     fn finalize_write(&self) -> Result<(), FspError> {
         let backend = self.backend.clone().ok_or_else(err_access_denied)?;
-        let rel = self.rel.clone();
-        let mut slot = self.write.lock().map_err(|_| err_invalid_parameter())?;
+        let rel = self.rel.lock().clone();
+        let mut slot = self.write.lock();
         let Some(state) = slot.take() else {
             return Ok(());
         };
         match state {
-            WriteState::Staged(staged) => Self::finalize_staged(&backend, &rel, staged),
+            WriteState::Staged(staged) => {
+                self.flushed_once.store(true, Ordering::SeqCst);
+                Self::finalize_staged(&backend, &rel, staged)
+            }
             WriteState::InPlace { file, size: _ } => {
                 // 关句柄再重开：Windows 上 rename 覆盖打开中的文件会失败。
                 drop(file);
@@ -410,7 +487,8 @@ impl FileContext {
 
     /// 暂存终裁（M9/B090100）：暂存期算好的哈希/长度直接交
     /// [`ViewBackend::finish_staged`]，不再把内容重写进临时副本。溢写句柄先关
-    /// （Windows rename 前置条件）；失败时 best-effort 清理溢写文件，
+    /// （Windows rename 前置条件）；成功时清理溢写文件；失败时先把溢写内容
+    /// 原子移到（或复制到）upper 目标路径保底保留用户数据，再清理临时文件，
     /// upper 既有内容不受影响。
     fn finalize_staged(
         backend: &ViewBackend,
@@ -426,14 +504,54 @@ impl FileContext {
             Some(path) => ViewStaged::Spill(path),
             None => ViewStaged::Memory(mem.as_slice()),
         };
-        let result = backend
+        match backend
             .finish_staged(rel, hash, size, content)
             .map(|_| ())
-            .map_err(fsp_err);
-        if let Some(path) = &spill_path {
-            let _ = std::fs::remove_file(path);
+            .map_err(fsp_err)
+        {
+            Ok(()) => {
+                if let Some(path) = &spill_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(path) = &spill_path {
+                    preserve_staged_spill(backend, rel, path);
+                    // 改名成功时文件已不在原位；复制成功时移除源副本。
+                    let _ = std::fs::remove_file(path);
+                }
+                Err(e)
+            }
         }
-        result
+    }
+
+    /// 将内存暂存溢写到 upper 目录内的隐藏临时文件（`.wtfs-tmp-w-*`）。
+    fn spill_memory_to_disk(
+        backend: &ViewBackend,
+        rel: &str,
+        mem: Vec<u8>,
+    ) -> Result<Spill, FspError> {
+        let dir = backend.upper_abs(rel);
+        let parent = dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| backend.upper_abs(""));
+        std::fs::create_dir_all(&parent).map_err(FspError::from)?;
+        let path = parent.join(format!(
+            ".wtfs-tmp-w-{}-{}",
+            std::process::id(),
+            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(FspError::from)?;
+        file.write_all(&mem).map_err(FspError::from)?;
+        Ok(Spill { path, file })
     }
 
     /// 读句柄当前内容（暂存 → 内存/溢写；就地/只读 → 后端解析的源文件）。
@@ -442,7 +560,7 @@ impl FileContext {
             return Err(err_access_denied());
         }
         {
-            let mut slot = self.write.lock().map_err(|_| err_invalid_parameter())?;
+            let mut slot = self.write.lock();
             if let Some(WriteState::Staged(staged)) = slot.as_mut() {
                 if offset >= staged.size {
                     return Ok(0);
@@ -462,7 +580,7 @@ impl FileContext {
             }
         }
         let backend = self.backend.as_ref().ok_or_else(err_access_denied)?;
-        let Some(source) = backend.source_path(&self.rel).map_err(fsp_err)? else {
+        let Some(source) = backend.source_path(&self.rel.lock()).map_err(fsp_err)? else {
             return Err(err_not_found());
         };
         let md = std::fs::metadata(&source).map_err(FspError::from)?;
@@ -481,12 +599,35 @@ impl FileContext {
     fn handle_stat(&self) -> Result<Stat, FspError> {
         let backend = self.backend.as_ref().ok_or_else(err_access_denied)?;
         {
-            let slot = self.write.lock().map_err(|_| err_invalid_parameter())?;
+            let slot = self.write.lock();
             if let Some(WriteState::Staged(staged)) = slot.as_ref() {
                 return self.projected_stat(backend, staged);
             }
         }
-        backend.stat(&self.rel).map_err(fsp_err)?.ok_or_else(err_not_found)
+        backend
+            .stat(&self.rel.lock())
+            .map_err(fsp_err)?
+            .ok_or_else(err_not_found)
+    }
+}
+
+/// 暂存终裁失败的兜底：把溢写文件原子移到（失败再复制到）`upper_abs(rel)`，
+/// 保底保留用户数据；成功与否都只告警，不掩盖原终裁错误。
+fn preserve_staged_spill(backend: &ViewBackend, rel: &str, spill_path: &std::path::Path) {
+    let dest = backend.upper_abs(rel);
+    if dest == spill_path {
+        return;
+    }
+    if let Some(parent) = dest.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            tracing::warn!(rel = %rel, error = %e, "spill preserve: create parent dir failed");
+            return;
+        }
+    }
+    let preserved = std::fs::rename(spill_path, &dest)
+        .or_else(|_| std::fs::copy(spill_path, &dest).map(|_| ()));
+    if let Err(e) = preserved {
+        tracing::warn!(rel = %rel, error = %e, "failed to preserve staged spill content");
     }
 }
 
@@ -517,18 +658,6 @@ fn fill_file_info(info: &mut FileInfo, st: &Stat) {
     info.index_number = st.ino;
     info.hard_links = 0;
     info.ea_size = 0;
-}
-
-/// 挂载根的 stat（固定目录值）。
-fn mount_root_stat() -> Stat {
-    Stat {
-        dev: u64::from(wtfs_core::DEFAULT_VOLUME_SERIAL),
-        ino: MOUNT_ROOT_INO,
-        mode: 0o040755,
-        size: 0,
-        mtime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
-        ctime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
-    }
 }
 
 /// 大小写不敏感的 `*`/`?` 通配符匹配（read_directory pattern 兜底；
@@ -654,14 +783,14 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<(), FspError> {
         let span = Span::start();
         let out = self.overwrite_inner(context, file_info);
-        span.done_with_path(Metric::CbOverwrite, || context.rel.clone());
+        span.done_with_path(Metric::CbOverwrite, || context.rel.lock().clone());
         out
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         let span = Span::start();
         self.cleanup_inner(context, flags);
-        span.done_with_path(Metric::CbCleanup, || context.rel.clone());
+        span.done_with_path(Metric::CbCleanup, || context.rel.lock().clone());
     }
 
     fn flush(
@@ -683,14 +812,14 @@ impl FileSystemContext for WtfsContext {
         let span = Span::start();
         let out = (|| {
             let st = if context.backend.is_none() {
-                mount_root_stat()
+                self.mount_root_stat()
             } else {
                 context.handle_stat()?
             };
             fill_file_info(file_info, &st);
             Ok(())
         })();
-        span.done_with_path(Metric::CbGetFileInfo, || context.rel.clone());
+        span.done_with_path(Metric::CbGetFileInfo, || context.rel.lock().clone());
         out
     }
 
@@ -707,7 +836,7 @@ impl FileSystemContext for WtfsContext {
             }
             Ok(fixed_security_descriptor_len())
         })();
-        span.done_with_path(Metric::CbGetSecurity, || context.rel.clone());
+        span.done_with_path(Metric::CbGetSecurity, || context.rel.lock().clone());
         out
     }
 
@@ -719,7 +848,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<u32, FspError> {
         let span = Span::start();
         let out = context.read_into(buffer, offset);
-        span.done_with_path(Metric::CbRead, || context.rel.clone());
+        span.done_with_path(Metric::CbRead, || context.rel.lock().clone());
         out
     }
 
@@ -734,7 +863,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<u32, FspError> {
         let span = Span::start();
         let out = self.write_inner(context, buffer, offset, write_to_eof, constrained_io, file_info);
-        span.done_with_path(Metric::CbWrite, || context.rel.clone());
+        span.done_with_path(Metric::CbWrite, || context.rel.lock().clone());
         out
     }
 
@@ -747,7 +876,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<u32, FspError> {
         let span = Span::start();
         let out = self.read_directory_inner(context, pattern, marker, buffer);
-        span.done_with_path(Metric::CbReadDirectory, || context.rel.clone());
+        span.done_with_path(Metric::CbReadDirectory, || context.rel.lock().clone());
         out
     }
 
@@ -760,7 +889,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<(), FspError> {
         let span = Span::start();
         let out = self.rename_inner(context, new_file_name, replace_if_exists);
-        span.done_with_path(Metric::CbRename, || context.rel.clone());
+        span.done_with_path(Metric::CbRename, || context.rel.lock().clone());
         out
     }
 
@@ -784,7 +913,7 @@ impl FileSystemContext for WtfsContext {
             last_change_time,
             file_info,
         );
-        span.done_with_path(Metric::CbSetBasicInfo, || context.rel.clone());
+        span.done_with_path(Metric::CbSetBasicInfo, || context.rel.lock().clone());
         out
     }
 
@@ -796,7 +925,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<(), FspError> {
         let span = Span::start();
         let out = self.set_delete_inner(context, delete_file);
-        span.done_with_path(Metric::CbSetDelete, || context.rel.clone());
+        span.done_with_path(Metric::CbSetDelete, || context.rel.lock().clone());
         out
     }
 
@@ -809,7 +938,7 @@ impl FileSystemContext for WtfsContext {
     ) -> Result<(), FspError> {
         let span = Span::start();
         let out = self.set_file_size_inner(context, new_size, set_allocation_size, file_info);
-        span.done_with_path(Metric::CbSetFileSize, || context.rel.clone());
+        span.done_with_path(Metric::CbSetFileSize, || context.rel.lock().clone());
         out
     }
 
@@ -858,8 +987,13 @@ impl WtfsContext {
                 if non_dir_requested {
                     return Err(err_not_a_directory());
                 }
-                fill_file_info(file_info.as_mut(), &mount_root_stat());
-                Ok(FileContext::dir(None, None, String::new()))
+                fill_file_info(file_info.as_mut(), &self.mount_root_stat());
+                Ok(FileContext::dir(
+                    Some(self.registry.clone()),
+                    None,
+                    None,
+                    String::new(),
+                ))
             }
             Route::Unknown { .. } => Err(err_not_found()),
             Route::Worktree { name, backend, rel } => {
@@ -877,7 +1011,12 @@ impl WtfsContext {
                         ctime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
                     });
                     fill_file_info(file_info.as_mut(), &st);
-                    return Ok(FileContext::dir(Some(name), Some(backend), rel));
+                    return Ok(FileContext::dir(
+                        Some(self.registry.clone()),
+                        Some(name),
+                        Some(backend),
+                        rel,
+                    ));
                 }
                 let st = backend.stat(&rel).map_err(fsp_err)?.ok_or_else(err_not_found)?;
                 let is_dir = st.mode & 0o170000 == 0o040000;
@@ -889,9 +1028,14 @@ impl WtfsContext {
                 }
                 fill_file_info(file_info.as_mut(), &st);
                 if is_dir {
-                    Ok(FileContext::dir(Some(name), Some(backend), rel))
+                    Ok(FileContext::dir(
+                        Some(self.registry.clone()),
+                        Some(name),
+                        Some(backend),
+                        rel,
+                    ))
                 } else {
-                    let fctx = FileContext::file(Some(name), backend, rel);
+                    let fctx = FileContext::file(Some(self.registry.clone()), Some(name), backend, rel);
                     // 覆写类 disposition（B060100）：WinFSP 用户态对覆写打开
                     // 只调 Open（Overwrite op 由内核 best-effort 补发、可能
                     // 不达），EOF 收缩语义由标记在首次写/cleanup 落地。
@@ -934,6 +1078,7 @@ impl WtfsContext {
                 fill_file_info(file_info.as_mut(), &st);
                 self.notify.push(&mount_path(&name, ""), FILE_ACTION_ADDED);
                 return Ok(FileContext::dir(
+                    Some(self.registry.clone()),
                     Some(name),
                     Some(ViewBackend::Overlay(overlay)),
                     String::new(),
@@ -970,7 +1115,12 @@ impl WtfsContext {
                         });
                     fill_file_info(file_info.as_mut(), &st);
                     self.notify_change(&name, &rel, FILE_ACTION_ADDED);
-                    return Ok(FileContext::dir(Some(name), Some(backend), rel));
+                    return Ok(FileContext::dir(
+                        Some(self.registry.clone()),
+                        Some(name),
+                        Some(backend),
+                        rel,
+                    ));
                 }
                 if !initializing
                     && matches!(
@@ -997,7 +1147,12 @@ impl WtfsContext {
                     ctime_ns: wtfs_core::FIXED_STAT_EPOCH_UNIX_NS,
                 };
                 fill_file_info(file_info.as_mut(), &st);
-                let fctx = FileContext::file(Some(name.clone()), backend.clone(), rel.clone());
+                let fctx = FileContext::file(
+                    Some(self.registry.clone()),
+                    Some(name.clone()),
+                    backend.clone(),
+                    rel.clone(),
+                );
                 // B100100：标记为"新建文件句柄"——零写入关闭也要在 cleanup
                 // 物化空文件（NT 语义），否则 git checkout 的零字节 blob
                 // （O_CREAT|O_EXCL 写 0 字节）在视图里不存在。
@@ -1039,7 +1194,7 @@ impl WtfsContext {
         }
         let st = context.handle_stat()?;
         fill_file_info(file_info, &st);
-        self.notify_change(&name, &context.rel, FILE_ACTION_MODIFIED);
+        self.notify_change(&name, &context.rel.lock(), FILE_ACTION_MODIFIED);
         Ok(())
     }
 
@@ -1052,7 +1207,7 @@ impl WtfsContext {
             None => return,
         };
         let name = context.route_name.clone().unwrap_or_default();
-        if context.rel.is_empty() {
+        if context.rel.lock().is_empty() {
             // worktree 根 delete-on-close（`git worktree remove` 的最后一步
             // rmdir，B060100）：与 daemon watcher 的元数据消失路径一致——
             // B1 删 DB 行（级联清子表；upper 目录随后变孤儿，由 `wtfs gc`
@@ -1067,12 +1222,9 @@ impl WtfsContext {
             }
             return;
         }
-        let rel = context.rel.clone();
+        let rel = context.rel.lock().clone();
 
-        let mut slot = match context.write.lock() {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+        let mut slot = context.write.lock();
         let state = slot.take();
         drop(slot);
         match state {
@@ -1130,33 +1282,55 @@ impl WtfsContext {
                         Ok(_) => self.notify_change(&name, &rel, FILE_ACTION_REMOVED),
                         Err(e) => tracing::warn!(rel = %rel, error = %e, "delete failed"),
                     }
-                } else if context.truncate_open.load(Ordering::SeqCst)
-                    || context.created_new.load(Ordering::SeqCst)
-                {
-                    // 零写入关闭兜底，两条路径同语义（与模板一致的空内容回落
-                    // lower，否则落空 upper——git 空文件 blob 路径）：
-                    // * B060100：覆写类打开（CREATE_ALWAYS/TRUNCATE_EXISTING）
-                    //   打开即清空，EOF = 0；
-                    // * B100100：新建打开（CREATE_NEW，git checkout 的
-                    //   O_CREAT|O_EXCL 零字节 blob）NT 语义 = 文件已存在、
-                    //   EOF = 0。create 当场已由 prepare_created_file 保证
-                    //   路径可解析，此处补终裁（持久性 + 模板一致回收）。
-                    let result = backend
-                        .finish_staged(
-                            &rel,
-                            wtfs_core::hash_bytes(&[]),
-                            0,
-                            ViewStaged::Memory(&[]),
-                        )
-                        .map(|_| ())
-                        .map_err(fsp_err);
-                    match result {
-                        Ok(()) => self.notify_change(&name, &rel, FILE_ACTION_MODIFIED),
-                        Err(e) => tracing::warn!(
-                            rel = %rel,
-                            error = %e,
-                            "zero-write finalize failed; content preserved"
-                        ),
+                } else {
+                    if context.truncate_open.load(Ordering::SeqCst)
+                        || context.created_new.load(Ordering::SeqCst)
+                    {
+                        // 零写入关闭兜底，两条路径同语义（与模板一致的空内容回落
+                        // lower，否则落空 upper——git 空文件 blob 路径）：
+                        // * B060100：覆写类打开（CREATE_ALWAYS/TRUNCATE_EXISTING）
+                        //   打开即清空，EOF = 0；
+                        // * B100100：新建打开（CREATE_NEW，git checkout 的
+                        //   O_CREAT|O_EXCL 零字节 blob）NT 语义 = 文件已存在、
+                        //   EOF = 0。create 当场已由 prepare_created_file 保证
+                        //   路径可解析，此处补终裁（持久性 + 模板一致回收）。
+                        // flush 已终裁过暂存的句柄（flushed_once）内容已持久，
+                        // 不得被空内容终裁覆写。
+                        if !context.flushed_once.load(Ordering::SeqCst) {
+                            let result = backend
+                                .finish_staged(
+                                    &rel,
+                                    wtfs_core::hash_bytes(&[]),
+                                    0,
+                                    ViewStaged::Memory(&[]),
+                                )
+                                .map(|_| ())
+                                .map_err(fsp_err);
+                            match result {
+                                Ok(()) => {
+                                    self.notify_change(&name, &rel, FILE_ACTION_MODIFIED)
+                                }
+                                Err(e) => tracing::warn!(
+                                    rel = %rel,
+                                    error = %e,
+                                    "zero-write finalize failed; content preserved"
+                                ),
+                            }
+                        }
+                    }
+                    // mmap 等旁路写入：内核以 cleanup 标志通知 mtime 变化——
+                    // upper 物理文件存在则刷新真实 mtime（VFS 看不到映射写，
+                    // stat 推导自真实 mtime，此处保证口径一致）。
+                    if winfsp::constants::FspCleanupFlags::FspCleanupSetLastWriteTime
+                        .is_flagged(flags)
+                    {
+                        let upper = backend.upper_abs(&rel);
+                        if upper.symlink_metadata().map(|m| m.is_file()).unwrap_or(false) {
+                            let _ = OpenOptions::new()
+                                .write(true)
+                                .open(&upper)
+                                .and_then(|f| f.set_modified(SystemTime::now()));
+                        }
                     }
                 }
             }
@@ -1173,7 +1347,7 @@ impl WtfsContext {
             return Ok(());
         };
         if context.backend.is_none() {
-            fill_file_info(file_info, &mount_root_stat());
+            fill_file_info(file_info, &self.mount_root_stat());
             return Ok(());
         }
         if !context.is_dir {
@@ -1229,7 +1403,7 @@ impl WtfsContext {
         let self_stat;
         if context.backend.is_none() {
             // 挂载根：枚举已注册 worktree。
-            self_stat = mount_root_stat();
+            self_stat = self.mount_root_stat();
             for name in self.registry.names() {
                 entries.push((
                     name.clone(),
@@ -1245,12 +1419,12 @@ impl WtfsContext {
             }
         } else {
             let backend = context.backend.as_ref().ok_or_else(err_access_denied)?;
-            let rel = context.rel.as_str();
-            self_stat = backend.stat(rel).map_err(fsp_err)?.ok_or_else(err_not_found)?;
+            let rel = context.rel.lock().clone();
+            self_stat = backend.stat(&rel).map_err(fsp_err)?.ok_or_else(err_not_found)?;
             // M13/B130100：父目录解析一次 + 枚举元数据直接推导子项 stat
             // （旧实现逐子项全量重解析，每子项 2 次 NTFS 探测，是 status 的
             // 头号开销）。
-            for (name, st) in backend.list_stat(rel).map_err(fsp_err)? {
+            for (name, st) in backend.list_stat(&rel).map_err(fsp_err)? {
                 entries.push((name, st));
             }
         }
@@ -1293,7 +1467,7 @@ impl WtfsContext {
             return Err(err_access_denied());
         }
         let backend = context.backend.clone().expect("checked above");
-        let rel = context.rel.clone();
+        let rel = context.rel.lock().clone();
         let name = context.route_name.clone().ok_or_else(err_invalid_parameter)?;
         let Route::Worktree {
             name: new_name,
@@ -1321,6 +1495,8 @@ impl WtfsContext {
         // 源句柄可能有暂存内容：先终裁再重命名。
         context.finalize_write()?;
         backend.rename(&rel, &new_rel).map_err(fsp_err)?;
+        // 持句柄 rename：句柄视角的路径同步到新名，后续读写下落在新路径。
+        *context.rel.lock() = new_rel.clone();
         self.notify_change(&name, &rel, FILE_ACTION_RENAMED_OLD_NAME);
         self.notify_change(&name, &new_rel, FILE_ACTION_RENAMED_NEW_NAME);
         Ok(())
@@ -1347,7 +1523,7 @@ impl WtfsContext {
         // 重哈希自愈，正确性不受影响）。
         if last_write_time != 0 && !context.is_dir {
             let mtime_ns = unix_ns_from_filetime(last_write_time);
-            let upper = backend.upper_abs(&context.rel);
+            let upper = backend.upper_abs(&context.rel.lock());
             if upper.symlink_metadata().map(|m| !m.is_dir()).unwrap_or(false) {
                 let _ = std::fs::OpenOptions::new()
                     .write(true)
@@ -1369,7 +1545,7 @@ impl WtfsContext {
         delete_file: bool,
     ) -> Result<(), FspError> {
         let backend = context.backend.as_ref().ok_or_else(err_access_denied)?;
-        if context.rel.is_empty() {
+        if context.rel.lock().is_empty() {
             // worktree 根目录删除（B060100，`git worktree remove` 的收尾
             // rmdir）：initializing（checkout 进行中）拒绝；视图仍有可见条目
             // 拒绝（与普通目录一致）。挂载根已在上面（backend=None）拒绝。
@@ -1388,7 +1564,8 @@ impl WtfsContext {
         // 非根路径：句柄级操作，不做 initializing 门控（暂存句柄可
         // delete-on-close）。
         if delete_file && context.is_dir {
-            let non_empty = !backend.list(&context.rel).map_err(fsp_err)?.is_empty();
+            let non_empty =
+                !backend.list(&context.rel.lock()).map_err(fsp_err)?.is_empty();
             if non_empty {
                 return Err(err_dir_not_empty());
             }
@@ -1407,6 +1584,8 @@ impl WtfsContext {
         if context.is_dir {
             return Err(err_is_directory());
         }
+        let backend = context.backend.as_ref().ok_or_else(err_access_denied)?;
+        let rel = context.rel.lock().clone();
         // B060100：分配大小收缩即截断 EOF（NT 语义：EOF 不得超过分配大小）。
         // Rust std 对 CREATE_ALWAYS 的模拟（rust-lang/rust#115745：OPEN_ALWAYS
         // + FileAllocationInfo(0)）依赖此收缩截断；增长/持平仍只是预占提示，
@@ -1431,6 +1610,18 @@ impl WtfsContext {
                         Some(spill) => {
                             spill.file.set_len(new_size).map_err(FspError::from)?;
                             spill.file.seek(SeekFrom::Start(new_size)).map_err(FspError::from)?;
+                        }
+                        // 内存态超大 SetEndOfFile（恶意/超大分配）：先溢写转
+                        // 磁盘 spill 再 set_len，防一次性 resize 把进程 OOM。
+                        None if (new_size as usize) > STAGE_SPILL_BYTES => {
+                            let mut spill = FileContext::spill_memory_to_disk(
+                                backend,
+                                &rel,
+                                std::mem::take(&mut staged.mem),
+                            )?;
+                            spill.file.set_len(new_size).map_err(FspError::from)?;
+                            spill.file.seek(SeekFrom::Start(new_size)).map_err(FspError::from)?;
+                            staged.spill = Some(spill);
                         }
                         None => staged.mem.resize(new_size as usize, 0),
                     }
@@ -1462,6 +1653,7 @@ impl WtfsContext {
         file_info: &mut FileInfo,
     ) -> Result<u32, FspError> {
         let backend = context.backend.as_ref().ok_or_else(err_access_denied)?;
+        let rel = context.rel.lock().clone();
         {
             let mut slot = context.ensure_write_state()?;
             match slot.as_mut().expect("ensure_write_state initializes") {
@@ -1484,22 +1676,12 @@ impl WtfsContext {
                     } else if append
                         && staged.mem.len() + buffer.len() > STAGE_SPILL_BYTES
                     {
-                        // 溢写：把内存内容落到 upper 内隐藏临时文件。
-                        let dir = backend.upper_abs(&context.rel);
-                        let parent = dir
-                            .parent()
-                            .map(|p| p.to_path_buf())
-                            .unwrap_or_else(|| backend.upper_abs(""));
-                        let path = parent.join(format!(
-                            ".wtfs-tmp-w-{}-{}",
-                            std::process::id(),
-                            SPILL_SEQ.fetch_add(1, Ordering::Relaxed)
-                        ));
-                        let mut file = File::create(&path).map_err(FspError::from)?;
-                        file.write_all(&staged.mem).map_err(FspError::from)?;
-                        file.write_all(buffer).map_err(FspError::from)?;
-                        staged.mem = Vec::new();
-                        staged.spill = Some(Spill { path, file });
+                        // 溢写：把内存内容落到 upper 内隐藏临时文件，再续写。
+                        let mut spill =
+                            FileContext::spill_memory_to_disk(backend, &rel, std::mem::take(&mut staged.mem))?;
+                        spill.file.write_all(buffer).map_err(FspError::from)?;
+                        spill.file.flush().map_err(FspError::from)?;
+                        staged.spill = Some(spill);
                     } else {
                         let off = offset as usize;
                         if staged.mem.len() < off + buffer.len() {

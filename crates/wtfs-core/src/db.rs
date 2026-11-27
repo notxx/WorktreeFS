@@ -45,14 +45,16 @@ pub struct Db {
 
 /// v1 schema（spec §8.2）。子表全部 `ON DELETE CASCADE`：
 /// 注销 worktree / 重建失败模板时一行 DELETE 即可清空派生元数据。
+/// `IF NOT EXISTS` 使 [migrate] 的建表步骤可重入（并发打开/中途失败重试
+/// 均收敛到同一 schema）。
 const SCHEMA_V1: &str = r#"
-CREATE TABLE repos (
+CREATE TABLE IF NOT EXISTS repos (
     id INTEGER PRIMARY KEY,
     root TEXT NOT NULL UNIQUE,
     common_git_dir TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL
 );
-CREATE TABLE templates (
+CREATE TABLE IF NOT EXISTS templates (
     id INTEGER PRIMARY KEY,
     repo_id INTEGER NOT NULL REFERENCES repos(id),
     base_commit TEXT NOT NULL,
@@ -62,7 +64,7 @@ CREATE TABLE templates (
     created_at INTEGER NOT NULL,
     UNIQUE(repo_id, base_commit)
 );
-CREATE TABLE template_files (
+CREATE TABLE IF NOT EXISTS template_files (
     template_id INTEGER NOT NULL REFERENCES templates(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     hash TEXT NOT NULL,
@@ -70,7 +72,7 @@ CREATE TABLE template_files (
     mode INTEGER NOT NULL,
     PRIMARY KEY(template_id, path)
 );
-CREATE TABLE worktrees (
+CREATE TABLE IF NOT EXISTS worktrees (
     id INTEGER PRIMARY KEY,
     repo_id INTEGER REFERENCES repos(id),
     path TEXT,
@@ -82,32 +84,32 @@ CREATE TABLE worktrees (
     config_json TEXT NOT NULL,
     created_at INTEGER NOT NULL
 );
-CREATE INDEX idx_worktrees_path ON worktrees(path);
-CREATE TABLE dedupe (
+CREATE INDEX IF NOT EXISTS idx_worktrees_path ON worktrees(path);
+CREATE TABLE IF NOT EXISTS dedupe (
     worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     state TEXT NOT NULL,
     PRIMARY KEY(worktree_id, path)
 );
-CREATE TABLE whiteouts (
+CREATE TABLE IF NOT EXISTS whiteouts (
     worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     PRIMARY KEY(worktree_id, path)
 );
-CREATE TABLE renames (
+CREATE TABLE IF NOT EXISTS renames (
     worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
     from_path TEXT NOT NULL,
     to_path TEXT NOT NULL,
     PRIMARY KEY(worktree_id, from_path)
 );
-CREATE TABLE file_ids (
+CREATE TABLE IF NOT EXISTS file_ids (
     worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     id INTEGER NOT NULL,
     PRIMARY KEY(worktree_id, path)
 );
-CREATE UNIQUE INDEX idx_file_ids_wt_id ON file_ids(worktree_id, id);
-CREATE TABLE stat_cache (
+CREATE UNIQUE INDEX IF NOT EXISTS idx_file_ids_wt_id ON file_ids(worktree_id, id);
+CREATE TABLE IF NOT EXISTS stat_cache (
     worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
     path TEXT NOT NULL,
     mtime_ns INTEGER NOT NULL,
@@ -188,7 +190,7 @@ impl Db {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         // journal_mode 在内存库上返回 "memory"（无 WAL），无碍正确性。
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
@@ -197,7 +199,7 @@ impl Db {
              PRAGMA journal_mode = WAL;",
         )
         .map_err(db_err)?;
-        migrate(&conn)?;
+        migrate(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             stats: Arc::new(TxStats::default()),
@@ -251,8 +253,10 @@ impl Db {
 
 /// `PRAGMA user_version` 驱动的迁移；高于本 crate 支持的版本直接拒绝
 /// （旧程序写新库会破坏数据）。逐级升级：`version < N` 步骤只追加不重写，
-/// v1 库与全新库最终收敛到同一物理 schema。
-fn migrate(conn: &Connection) -> Result<()> {
+/// v1 库与全新库最终收敛到同一物理 schema。`version < 1` 的建表与
+/// `user_version = 1` 包在同一 `BEGIN IMMEDIATE` 事务里：并发打开同一
+/// 新库时第二个连接要么看到完整 v1，要么在写锁上等待，不出现半套 schema。
+fn migrate(conn: &mut Connection) -> Result<()> {
     let version: i64 = conn
         .query_row("PRAGMA user_version", params![], |r| r.get(0))
         .map_err(db_err)?;
@@ -262,7 +266,12 @@ fn migrate(conn: &Connection) -> Result<()> {
         )));
     }
     if version < 1 {
-        conn.execute_batch(SCHEMA_V1).map_err(db_err)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute_batch(SCHEMA_V1).map_err(db_err)?;
+        tx.pragma_update(None, "user_version", 1).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
     }
     if version < 2 {
         conn.execute_batch(SCHEMA_V2).map_err(db_err)?;
@@ -321,6 +330,11 @@ fn migrate_v3_to_v4(conn: &Connection) -> Result<()> {
             .map_err(db_err)?;
         for row in rows {
             let (id, upper) = row.map_err(db_err)?;
+            // 空 upper_path（极早期损坏行）没有 upper 根可挂标记树：跳过，
+            // 否则 MarkerStore 会把标记写进进程当前工作目录。
+            if upper.trim().is_empty() {
+                continue;
+            }
             uppers.insert(id, upper);
         }
     }
@@ -554,6 +568,48 @@ mod tests {
             .unwrap();
         assert!(state.whites.contains("gone.txt"));
         assert_eq!(state.redirects, vec![("src".to_string(), "dst".to_string())]);
+    }
+
+    /// v1 库含空 upper_path 的损坏行：迁移跳过该行（不向进程 CWD 落标记）、
+    /// 正常行的标记照常转换、版本收敛到 4。
+    #[test]
+    fn migrates_v1_skips_empty_upper_path_rows() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("meta.db");
+        let upper = dir.path().join("worktrees").join("wt-7").join("upper");
+        std::fs::create_dir_all(&upper).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO repos(id, root, common_git_dir, created_at) VALUES (1, 'r', '', 0);
+                 INSERT INTO worktrees(id, repo_id, upper_path, status, config_json, created_at)
+                     VALUES (7, 1, '{}', 'ready', '{{}}', 0),
+                            (8, 1, '', 'ready', '{{}}', 0);
+                 INSERT INTO whiteouts(worktree_id, path) VALUES (7, 'gone.txt'), (8, 'ghost.txt');",
+                upper.to_string_lossy().replace('\\', "/")
+            ))
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        {
+            let conn = db.lock();
+            let version: i64 = conn
+                .query_row("PRAGMA user_version", params![], |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 4);
+        }
+        // wt-7 的标记照常转换；wt-8（空 upper）被跳过，不向进程 CWD 写 meta/。
+        let state = crate::overlay_markers::MarkerStore::new(upper.clone())
+            .load()
+            .unwrap();
+        assert!(state.whites.contains("gone.txt"));
+        assert!(
+            !std::env::current_dir().unwrap().join("meta").exists(),
+            "空 upper_path 行不得把标记写进进程 CWD"
+        );
     }
 
     /// 真实 v2 库（带 stat_cache 索引、user_version=2）→ 直接升 v4。

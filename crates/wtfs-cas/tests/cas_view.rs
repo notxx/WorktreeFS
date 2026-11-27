@@ -5,13 +5,15 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tempfile::TempDir;
 use wtfs_cas::{
     CasView, CasViewConfig, CatFile, DEFAULT_VOLUME_SERIAL, EntryKind, FIXED_STAT_EPOCH_UNIX_NS,
-    HydrationCache, MODE_DIR, MODE_EXEC, MODE_REGULAR, Manifest, WriteState, file_id,
+    HydrationCache, MarkerLog, MODE_DIR, MODE_EXEC, MODE_REGULAR, Manifest, StagedSource,
+    WriteState, file_id,
 };
 
 struct Fixture {
@@ -340,6 +342,121 @@ fn directory_delete_and_recreate_is_opaque() {
         .find(|e| e.name == "docs")
         .unwrap();
     assert_eq!(e.kind, EntryKind::Directory);
+}
+
+/// H2 回归：删除含 lower 文件的目录后重建 upper 目录，经视图写入的新
+/// 文件不受祖先目录墓碑遮蔽——stat / read / list / remove 四口径一致。
+#[test]
+fn opaque_rebuilt_dir_new_upper_files_visible_and_consistent() {
+    let mut fx = fixture_rich();
+
+    // 删除 manifest 目录 → 目录级墓碑持久化，lower 子树隐藏。
+    assert!(fx.view.remove("docs").unwrap());
+    assert!(fx.view.whites().contains("docs"));
+    assert!(fx.view.stat("docs/usage.md").unwrap().is_none());
+
+    // 重建 upper 目录（祖先墓碑保持不清），经 write / finish_staged 写入。
+    std::fs::create_dir_all(fx.upper_root.join("docs")).unwrap();
+    let out = fx.view.write("docs/fresh.md", b"fresh bytes\n").unwrap();
+    assert_eq!(out.state, WriteState::New);
+    let out = fx
+        .view
+        .finish_staged("docs/second.md", 4, StagedSource::Memory(b"sec\n"))
+        .unwrap();
+    assert_eq!(out.state, WriteState::New);
+    assert!(
+        fx.view.whites().contains("docs"),
+        "祖先目录墓碑只遮蔽 manifest 下层，不被写入清除"
+    );
+
+    // stat：重建目录内的 upper 新文件必须可见。
+    let st = fx
+        .view
+        .stat("docs/fresh.md")
+        .unwrap()
+        .expect("祖先墓碑不得遮蔽重建目录内的 upper 新文件");
+    assert_eq!(st.size, 12);
+    assert!(fx.view.stat("docs/second.md").unwrap().is_some());
+
+    // read：内容一致。
+    assert_eq!(
+        fx.view.read("docs/fresh.md").unwrap().unwrap(),
+        b"fresh bytes\n"
+    );
+
+    // list：目录枚举只见 upper 内容，lower 子树仍隐藏。
+    assert_eq!(
+        fx.view
+            .list("docs")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<Vec<_>>(),
+        vec!["fresh.md", "second.md"]
+    );
+    assert!(fx.view.read("docs/usage.md").unwrap().is_none());
+
+    // remove：删除后 stat / read / list 一致消失。
+    assert!(fx.view.remove("docs/fresh.md").unwrap());
+    assert!(fx.view.stat("docs/fresh.md").unwrap().is_none());
+    assert!(fx.view.read("docs/fresh.md").unwrap().is_none());
+    assert_eq!(
+        fx.view
+            .list("docs")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect::<Vec<_>>(),
+        vec!["second.md"]
+    );
+}
+
+/// P4 回归：MarkerLog 超过 1024 条触发压实，重开后状态与压实前完全一致。
+#[test]
+fn marker_log_compaction_preserves_state_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let meta = dir.path().join("meta");
+
+    let mut log = MarkerLog::open(&meta).unwrap();
+    for i in 0..1100 {
+        log.add(&format!("dir{i:04}/file.txt")).unwrap();
+    }
+    // 1100 add + 600 remove = 1700 条记录：remove 进行到 replayed=1467 >
+    // 1024 且 > 2×733 时触发 temp+rename 压实为只含存活 add 的快照。
+    for i in 0..600 {
+        log.remove(&format!("dir{i:04}/file.txt")).unwrap();
+    }
+    assert_eq!(log.whites().len(), 500);
+
+    let count_records = |raw: &[u8]| -> usize {
+        let mut off = 0usize;
+        let mut n = 0usize;
+        while off + 5 <= raw.len() {
+            let len =
+                u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
+            if len < 1 || off + 4 + len > raw.len() {
+                break;
+            }
+            n += 1;
+            off += 4 + len;
+        }
+        n
+    };
+    let raw = std::fs::read(meta.join("markers.log")).unwrap();
+    let total = count_records(&raw);
+    assert!(total < 1700, "压实已触发（不压实应为 1700 条），实际 {total}");
+    assert!(total >= 500, "快照至少含全部存活条目，实际 {total}");
+
+    let before: BTreeSet<String> = log.whites().iter().cloned().collect();
+    drop(log);
+    let reopened = MarkerLog::open(&meta).unwrap();
+    let after: BTreeSet<String> = reopened.whites().iter().cloned().collect();
+    assert_eq!(before, after, "重开后状态与压实前完全一致");
+    assert_eq!(after.len(), 500);
+    assert!(after.contains("dir0600/file.txt"));
+    assert!(!after.contains("dir0599/file.txt"));
+    assert!(reopened.blocks("dir0600/file.txt"));
+    assert!(!reopened.blocks("dir0000/file.txt"));
 }
 
 #[test]

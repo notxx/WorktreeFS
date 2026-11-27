@@ -36,9 +36,16 @@ impl NotifyHub {
         }
     }
 
-    /// 入队一条事件。
+    /// 入队一条事件。队尾 `(path, action)` 完全相同的事件合并去重——突发
+    /// 写入（checkout/构建）时同一目标的重复通知只保留一条，降低队列溢出。
     pub fn push(&self, name: &str, action: u32) {
         let mut q = self.queue.lock();
+        if q
+            .back()
+            .is_some_and(|e| e.name == name && e.action == action)
+        {
+            return;
+        }
         // 有界：极端积压时丢弃最旧事件（监视器会做重新枚举兜底）。
         if q.len() >= 4096 {
             q.pop_front();

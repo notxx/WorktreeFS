@@ -1,17 +1,26 @@
-//! 控制管道 `\\.\pipe\wtfs`（spec §5.3）：一行 JSON 请求 / 一行 JSON 响应。
+//! 控制管道（spec §3.4：`\\.\pipe\wtfs` 与按仓库派生的 `\\.\pipe\wtfs-<repo-id>`）。
+//! 一行 JSON 请求 / 一行 JSON 响应。
 //!
-//! * 服务端：`CreateNamedPipeW`（字节模式、拒绝远程）+ 阻塞
-//!   `ConnectNamedPipe`；连接成功后把 HANDLE 包成 [`std::fs::File`] 交给
-//!   线程，用 std 读写——Win32 面缩到最小。停机经 `CancelIoEx` 唤醒阻塞的
-//!   accept，监听线程随 stop 标志退出。
-//! * 客户端：纯 std（`OpenOptions` 打开管道名即 `CreateFileW` 语义），
-//!   `ERROR_PIPE_BUSY`/实例空窗自动重试直到超时。
-//! * 协议：请求见 [`PipeRequest`]；响应一律 `{"ok":true, ...}` /
+//! * 服务端：[`PipeServer::spawn`] / [`PipeServer::spawn_envelope`] 在**主调
+//!   线程内同步创建首个管道实例**（`FILE_FLAG_FIRST_PIPE_INSTANCE`）——名称
+//!   已被占用或非法时立即返回 `Err`，绝不产生后台无限重试的僵尸监听线程；
+//!   拿到首个句柄后才转入后台 [`listen_loop`] 阻塞 `ConnectNamedPipe`，后续
+//!   轮次连续建实例失败超过 [`MAX_CREATE_FAILURES`] 次打 error 退出。停机经
+//!   `CancelIoEx` 唤醒阻塞的 accept，监听线程随 stop 标志退出。
+//! * 连接处理：handler 调用经 `catch_unwind` 包裹，panic 返回
+//!   `{"ok":false,"error":"internal server panic"}`，客户端不会永久挂死。
+//! * 协议：请求可以是裸 [`PipeRequest`]，或带目标仓库的信封
+//!   [`PipeEnvelope`]（`{"repo": <路径>, "op": ...}`，旧服务端忽略未知
+//!   `repo` 字段，向后兼容）；响应一律 `{"ok":true, ...}` /
 //!   `{"ok":false,"error":"..."}`（[`ok_value`]/[`err_value`]）。
+//! * 客户端 [`call`]/[`call_for_repo`]：连接重试 + 写请求后用
+//!   `PeekNamedPipe` 限时探测响应字节，连接 + 读响应总时长受 `timeout`
+//!   约束——服务端挂死时客户端必然能退出。
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,16 +28,24 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, HANDLE, ERROR_PIPE_CONNECTED};
+use windows::Win32::Foundation::{
+    GetLastError, HANDLE, ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED,
+};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::IO::CancelIoEx;
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
+    ConnectNamedPipe, CreateNamedPipeW, PeekNamedPipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
 /// 请求行上限（防异常客户端撑爆内存）。
 const MAX_LINE_BYTES: usize = 1 << 20;
+
+/// 后台轮次连续建实例失败的容忍上限；超过即 error 退出监听线程。
+const MAX_CREATE_FAILURES: u32 = 10;
+
+/// 客户端读响应的探测间隔。
+const PEEK_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// 控制请求。`Gc` 的 `max_age_days` 覆盖 daemon 默认旧模板阈值。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +71,16 @@ pub enum PipeRequest {
         max_age_days: Option<u64>,
     },
     Stop,
+}
+
+/// 线协议信封：可选目标仓库 + 扁平的请求体。多项目路由与归属校验基于
+/// `repo`；`None` 保留给本地默认路由（与旧版裸请求互通）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PipeEnvelope {
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(flatten)]
+    pub request: PipeRequest,
 }
 
 /// 响应构造：`{"ok":true, <data>}`。
@@ -82,8 +109,35 @@ pub fn err_value(message: impl Into<String>) -> serde_json::Value {
 /// 请求处理器：返回响应 JSON。
 pub type Handler = Arc<dyn Fn(&PipeRequest) -> serde_json::Value + Send + Sync>;
 
-/// 管道服务控制句柄：停机 + 唤醒阻塞的 accept。
+/// 信封处理器（多项目路由 / Hub 用）。
+pub type EnvelopeHandler = Arc<dyn Fn(&PipeEnvelope) -> serde_json::Value + Send + Sync>;
+
+/// 连接线程按行分发；解析失败返回错误响应（连接不被打断）。
 #[derive(Clone)]
+enum HandlerKind {
+    Plain(Handler),
+    Envelope(EnvelopeHandler),
+}
+
+impl HandlerKind {
+    fn dispatch(&self, line: &str) -> serde_json::Value {
+        match self {
+            HandlerKind::Plain(handler) => match serde_json::from_str::<PipeRequest>(line) {
+                Ok(request) => handler(&request),
+                Err(e) => err_value(format!("invalid request: {e}")),
+            },
+            HandlerKind::Envelope(handler) => {
+                match serde_json::from_str::<PipeEnvelope>(line) {
+                    Ok(envelope) => handler(&envelope),
+                    Err(e) => err_value(format!("invalid request: {e}")),
+                }
+            }
+        }
+    }
+}
+
+/// 管道服务控制句柄：停机 + 唤醒阻塞的 accept。
+#[derive(Debug, Clone)]
 pub struct PipeControl {
     stop: Arc<AtomicBool>,
     /// 处于 `ConnectNamedPipe` 等待中的 HANDLE 值（CancelIoEx 目标）。
@@ -98,10 +152,10 @@ impl PipeControl {
     /// 请求停止：置标志并取消在途 accept。
     ///
     /// 句柄的移除由监听线程在 `ConnectNamedPipe` 返回后负责（见
-    /// [`PipeServer::spawn`] 内的 listen_loop），这里只取消、不清空 pending，
-    /// 并短暂重试数次——覆盖“cancel 先于 IO 发起”的竞态窗口（stop 时句柄
-    /// 已在 pending、但监听线程尚未调 ConnectNamedPipe：首轮 CancelIoEx 是
-    /// no-op，重试轮会在 IO 真正挂起后命中）。
+    /// [`listen_loop`]），这里只取消、不清空 pending，并短暂重试数次——
+    /// 覆盖“cancel 先于 IO 发起”的竞态窗口（stop 时句柄已在 pending、但
+    /// 监听线程尚未调 ConnectNamedPipe：首轮 CancelIoEx 是 no-op，重试轮会
+    /// 在 IO 真正挂起后命中）。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         for _ in 0..5 {
@@ -122,71 +176,132 @@ impl PipeControl {
 pub struct PipeServer;
 
 impl PipeServer {
-    /// 启动监听线程。返回（控制句柄, 监听线程）；线程在 stop 后退出，
-    /// daemon 关停路径 join 它以回收 handler 持有的 Arc。
-    pub fn spawn(name: String, handler: Handler) -> std::io::Result<(PipeControl, std::thread::JoinHandle<()>)> {
+    /// 启动监听线程（裸请求协议）。**同步首绑**：先在主调线程创建首个管道
+    /// 实例，名称被占用/非法立即 `Err`；成功后转后台 accept。线程在 stop 后
+    /// 退出，daemon 关停路径 join 它以回收 handler 持有的 Arc。
+    pub fn spawn(
+        name: String,
+        handler: Handler,
+    ) -> std::io::Result<(PipeControl, std::thread::JoinHandle<()>)> {
+        Self::spawn_listener(name, HandlerKind::Plain(handler))
+    }
+
+    /// 启动监听线程（信封协议；支持带 `repo` 的多项目请求）。
+    pub fn spawn_envelope(
+        name: String,
+        handler: EnvelopeHandler,
+    ) -> std::io::Result<(PipeControl, std::thread::JoinHandle<()>)> {
+        Self::spawn_listener(name, HandlerKind::Envelope(handler))
+    }
+
+    fn spawn_listener(
+        name: String,
+        handler: HandlerKind,
+    ) -> std::io::Result<(PipeControl, std::thread::JoinHandle<()>)> {
         let stop = Arc::new(AtomicBool::new(false));
         let pending = Arc::new(Mutex::new(Vec::new()));
         let control = PipeControl {
             stop: stop.clone(),
             pending: pending.clone(),
         };
+        // 同步首绑（fail-fast）：主调线程创建首个实例；此处失败 = 管道已被
+        // 其他进程占用或名称非法，立即把错误交给调用者。
+        let first_instance = create_pipe_instance(&name, true)?;
         let join = std::thread::Builder::new()
             .name("wtfs-pipe-listen".to_string())
-            .spawn(move || listen_loop(name, handler, stop, pending))?;
+            .spawn(move || listen_loop(name, handler, first_instance, stop, pending))?;
         Ok((control, join))
     }
 }
 
+/// 创建一个命名管道服务实例；`first_instance` 时带
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE`（占用检测）。成功返回拥有所有权的句柄。
+fn create_pipe_instance(name: &str, first_instance: bool) -> std::io::Result<OwnedHandle> {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let mut open_mode = PIPE_ACCESS_DUPLEX;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    let pipe_mode: NAMED_PIPE_MODE =
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+    let handle = unsafe {
+        CreateNamedPipeW(
+            PCWSTR(wide.as_ptr()),
+            open_mode,
+            pipe_mode,
+            PIPE_UNLIMITED_INSTANCES,
+            4096,
+            4096,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        let code = unsafe { GetLastError() };
+        let message = if code.0 == ERROR_ACCESS_DENIED.0 {
+            format!("pipe {name} is already in use by another process")
+        } else {
+            format!("CreateNamedPipeW({name}) failed with win32 error {}", code.0)
+        };
+        let kind = if code.0 == ERROR_ACCESS_DENIED.0 {
+            std::io::ErrorKind::PermissionDenied
+        } else {
+            std::io::ErrorKind::Other
+        };
+        return Err(std::io::Error::new(kind, message));
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
+}
+
 fn listen_loop(
     name: String,
-    handler: Handler,
+    handler: HandlerKind,
+    first_instance: OwnedHandle,
     stop: Arc<AtomicBool>,
     pending: Arc<Mutex<Vec<usize>>>,
 ) {
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    let mut first_instance = true;
     tracing::info!(pipe = %name, "control pipe listening");
+    let mut consecutive_failures: u32 = 0;
+    let mut next_handle = Some(first_instance);
 
     while !stop.load(Ordering::Relaxed) {
-        let mut open_mode = PIPE_ACCESS_DUPLEX;
-        if first_instance {
-            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
-        let pipe_mode: NAMED_PIPE_MODE =
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        let handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                open_mode,
-                pipe_mode,
-                PIPE_UNLIMITED_INSTANCES,
-                4096,
-                4096,
-                0,
-                None,
-            )
+        let handle = match next_handle.take() {
+            Some(handle) => handle,
+            None => match create_pipe_instance(&name, false) {
+                Ok(handle) => {
+                    consecutive_failures = 0;
+                    handle
+                }
+                Err(e) => {
+                    consecutive_failures += 1;
+                    if consecutive_failures > MAX_CREATE_FAILURES {
+                        tracing::error!(
+                            pipe = %name,
+                            failures = consecutive_failures,
+                            error = %e,
+                            "control pipe creation keeps failing; listener exiting"
+                        );
+                        break;
+                    }
+                    tracing::warn!(pipe = %name, error = %e, "CreateNamedPipeW failed");
+                    std::thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+            },
         };
-        if handle.is_invalid() {
-            let code = unsafe { GetLastError() };
-            tracing::warn!(pipe = %name, code = code.0, "CreateNamedPipeW failed");
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        }
-        first_instance = false;
 
-        let raw = handle.0 as usize;
+        let raw = handle.as_raw_handle() as usize;
         pending.lock().push(raw);
         if stop.load(Ordering::Relaxed) {
             pending.lock().retain(|h| *h != raw);
-            // 停机：释放刚创建的实例（CloseHandle），监听线程退出。
-            drop(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+            // 停机：释放刚创建的实例，监听线程退出。
+            drop(handle);
             break;
         }
 
         // 阻塞 accept。句柄在 pending 中保留到 ConnectNamedPipe 返回之后才移除，
         // 保证此窗口内的 stop() 仍能 CancelIoEx 命中（评审 P2-2）。
-        let connected = unsafe { ConnectNamedPipe(handle, None) };
+        let connected = unsafe { ConnectNamedPipe(HANDLE(handle.as_raw_handle()), None) };
         pending.lock().retain(|h| *h != raw);
 
         let client_ready = match &connected {
@@ -197,7 +312,7 @@ fn listen_loop(
             // 未连接（含 stop 触发的 ERROR_OPERATION_ABORTED）：立即释放实例，
             // 否则残留的监听实例会让停机后的客户端连上并永久阻塞。
             let stopped = stop.load(Ordering::Relaxed);
-            drop(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+            drop(handle);
             if stopped {
                 break;
             }
@@ -210,12 +325,11 @@ fn listen_loop(
         }
 
         // 交给连接线程；OwnedHandle 负责 CloseHandle。
-        let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
         let thread_handler = handler.clone();
         let spawned = std::thread::Builder::new()
             .name("wtfs-pipe-conn".to_string())
             .spawn(move || {
-                let file = File::from(owned);
+                let file = File::from(handle);
                 serve_connection(file, &thread_handler);
             });
         if spawned.is_err() {
@@ -225,8 +339,9 @@ fn listen_loop(
     tracing::info!(pipe = %name, "control pipe listener stopped");
 }
 
-/// 单连接服务：一行请求 → 一行响应；客户端断开即结束。
-fn serve_connection(file: File, handler: &Handler) {
+/// 单连接服务：一行请求 → 一行响应；客户端断开即结束。handler 调用经
+/// `catch_unwind` 包裹：panic 不击穿连接线程，客户端收到错误响应。
+fn serve_connection(file: File, handler: &HandlerKind) {
     let mut reader = BufReader::new(match file.try_clone() {
         Ok(clone) => clone,
         Err(e) => {
@@ -254,12 +369,13 @@ fn serve_connection(file: File, handler: &Handler) {
         return;
     }
     let line = String::from_utf8_lossy(&bytes);
-    let response = match serde_json::from_str::<PipeRequest>(line.trim()) {
-        Ok(request) => handler(&request),
-        Err(e) => err_value(format!("invalid request: {e}")),
-    };
+    let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handler.dispatch(line.trim())
+    }))
+    .unwrap_or_else(|_| err_value("internal server panic"));
     let mut file = file;
-    if let Err(e) = file.write_all(response.to_string().as_bytes())
+    if let Err(e) = file
+        .write_all(response.to_string().as_bytes())
         .and_then(|_| file.write_all(b"\n"))
         .and_then(|_| file.flush())
     {
@@ -267,31 +383,48 @@ fn serve_connection(file: File, handler: &Handler) {
     }
 }
 
-/// 客户端：发一条请求、收一条响应；管道忙/实例空窗自动重试。
+/// 客户端：发一条请求、收一条响应；连接与读响应总时长受 `timeout` 约束。
 pub fn call(
     name: &str,
     request: &PipeRequest,
     timeout: Duration,
 ) -> anyhow::Result<serde_json::Value> {
+    call_for_repo(name, None, request, timeout)
+}
+
+/// 带目标仓库的信封请求（多项目路由与归属校验；`repo_root = None` 时线
+/// 格式与旧版兼容）。
+pub fn call_for_repo(
+    name: &str,
+    repo_root: Option<&Path>,
+    request: &PipeRequest,
+    timeout: Duration,
+) -> anyhow::Result<serde_json::Value> {
+    let envelope = PipeEnvelope {
+        repo: repo_root.map(|p| p.to_string_lossy().into_owned()),
+        request: request.clone(),
+    };
+    let payload = format!("{}\n", serde_json::to_string(&envelope)?);
     let deadline = Instant::now() + timeout;
-    let payload = format!("{}\n", serde_json::to_string(request)?);
+    let mut file = open_pipe(name, deadline)?;
+    file.write_all(payload.as_bytes())?;
+    file.flush()?;
+    let line = read_response_line(name, &file, deadline)?;
+    let value: serde_json::Value = serde_json::from_str(line.trim())
+        .map_err(|e| anyhow::anyhow!("invalid pipe response {line:?}: {e}"))?;
+    Ok(value)
+}
+
+/// 打开管道；`ERROR_PIPE_BUSY`/实例空窗自动重试直到 deadline。
+fn open_pipe(name: &str, deadline: Instant) -> anyhow::Result<File> {
     loop {
         match OpenOptions::new().read(true).write(true).open(name) {
-            Ok(mut file) => {
-                file.write_all(payload.as_bytes())?;
-                file.flush()?;
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                let value: serde_json::Value = serde_json::from_str(line.trim())
-                    .map_err(|e| anyhow::anyhow!("invalid pipe response {line:?}: {e}"))?;
-                return Ok(value);
-            }
+            Ok(file) => return Ok(file),
             Err(e) => {
-                let busy = e.raw_os_error() == Some(ERROR_PIPE_BUSY_RAW);
                 if Instant::now() >= deadline {
                     return Err(anyhow::anyhow!("pipe {name} unreachable: {e}"));
                 }
+                let busy = e.raw_os_error() == Some(ERROR_PIPE_BUSY_RAW);
                 std::thread::sleep(if busy {
                     Duration::from_millis(20)
                 } else {
@@ -299,6 +432,40 @@ pub fn call(
                 });
             }
         }
+    }
+}
+
+/// 读一行响应：写请求后不在空管道上盲目阻塞，而是 `PeekNamedPipe` 轮询
+/// 可读字节直至 deadline——服务端 panic/挂死时客户端按超时退出。
+fn read_response_line(name: &str, file: &File, deadline: Instant) -> anyhow::Result<String> {
+    let mut reader = BufReader::new(file.try_clone()?);
+    let mut line = String::new();
+    loop {
+        let mut available = 0u32;
+        let peek = unsafe {
+            PeekNamedPipe(
+                HANDLE(file.as_raw_handle()),
+                None,
+                0,
+                None,
+                Some(&mut available),
+                None,
+            )
+        };
+        if let Err(e) = peek {
+            return Err(anyhow::anyhow!("pipe {name} peek failed: {e}"));
+        }
+        if available > 0 {
+            let read = reader.read_line(&mut line)?;
+            if read == 0 {
+                anyhow::bail!("pipe {name} closed without a response");
+            }
+            return Ok(line);
+        }
+        if Instant::now() >= deadline {
+            anyhow::bail!("pipe {name} read timed out");
+        }
+        std::thread::sleep(PEEK_POLL_INTERVAL);
     }
 }
 
@@ -324,6 +491,10 @@ mod tests {
         format!(r"\\.\pipe\wtfs-test-{tag}-{}", std::process::id())
     }
 
+    fn noop_handler() -> Handler {
+        Arc::new(|_| ok_value(serde_json::json!({})))
+    }
+
     fn spawn_echo(name: String) -> PipeControl {
         let handler: Handler = Arc::new(|req| match req {
             PipeRequest::Status => ok_value(serde_json::json!({"status": {"pid": 1}})),
@@ -336,6 +507,25 @@ mod tests {
             | PipeRequest::RemoveCas { .. } => ok_value(serde_json::json!({})),
         });
         PipeServer::spawn(name, handler).expect("spawn server").0
+    }
+
+    /// 带重试的 spawn：上一轮服务端的连接实例可能尚未完全释放（
+    /// FIRST_PIPE_INSTANCE 要求名字当时完全空闲），短暂重试避免测试自身竞态。
+    fn spawn_with_retry(
+        name: String,
+        handler: Handler,
+    ) -> (PipeControl, std::thread::JoinHandle<()>) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match PipeServer::spawn(name.clone(), handler.clone()) {
+                Ok(pair) => return pair,
+                Err(e) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = e;
+                }
+                Err(e) => panic!("pipe {name} never became spawnable: {e}"),
+            }
+        }
     }
 
     #[test]
@@ -413,7 +603,7 @@ mod tests {
                 PipeRequest::Status => ok_value(serde_json::json!({"ok echo": true})),
                 _ => ok_value(serde_json::json!({})),
             });
-            let (control, join) = PipeServer::spawn(name.clone(), handler).unwrap();
+            let (control, join) = spawn_with_retry(name.clone(), handler);
             // 穿插请求：把监听循环推进过 accept/移交各阶段。超时取短值——
             // stop 抢先取消 accept 时调用方按预期失败，不能拖慢整个测试。
             let caller = {
@@ -459,6 +649,109 @@ mod tests {
         // 管道实例随后被服务端释放；正常请求仍可用（新实例）。
         let response = call(&name, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
         assert_eq!(response["served"], serde_json::Value::Bool(true));
+        control.stop();
+    }
+
+    /// 同名管道二次 `spawn` 必须同步 fail-fast（占用错误立即上抛），且不
+    /// 留下会抢注管道名的僵尸监听线程。
+    #[test]
+    fn spawn_fails_fast_when_pipe_name_taken() {
+        let name = test_pipe_name("taken");
+        let control = spawn_echo(name.clone());
+
+        let started = Instant::now();
+        let err = PipeServer::spawn(name.clone(), noop_handler()).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "second spawn must fail fast, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("already in use"),
+            "unexpected error: {err}"
+        );
+
+        // 原 server 不受影响。
+        let response = call(&name, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+        assert_eq!(response["status"]["pid"], 1);
+
+        // 停机后名称可立即复用：证明失败的那次 spawn 没有留下僵尸重试线程。
+        control.stop();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let rebound = loop {
+            match PipeServer::spawn(name.clone(), noop_handler()) {
+                Ok((control, _join)) => break control,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("pipe {name} must be reusable after stop, got {e}"),
+            }
+        };
+        let response = call(&name, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+        assert_eq!(response["ok"], serde_json::Value::Bool(true));
+        rebound.stop();
+    }
+
+    /// 信封协议：`repo` 字段透传给信封 handler；裸请求（无 `repo`）仍可解析。
+    #[test]
+    fn envelope_round_trip_reaches_envelope_handler() {
+        let name = test_pipe_name("env");
+        let handler: EnvelopeHandler = Arc::new(|env| match (&env.repo, &env.request) {
+            (Some(repo), PipeRequest::Status) => ok_value(serde_json::json!({"repo": repo})),
+            (None, PipeRequest::Status) => ok_value(serde_json::json!({"bare": true})),
+            _ => err_value("unexpected envelope"),
+        });
+        let (control, _join) = PipeServer::spawn_envelope(name.clone(), handler).unwrap();
+
+        let response = call_for_repo(
+            &name,
+            Some(Path::new(r"C:\repo-a")),
+            &PipeRequest::Status,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(response["repo"].as_str(), Some(r"C:\repo-a"));
+
+        // 向后兼容：不带 repo 的信封同样可达。
+        let response = call(&name, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+        assert_eq!(response["bare"], serde_json::Value::Bool(true));
+
+        control.stop();
+    }
+
+    /// 读响应超时：handler 挂死时客户端必须在 deadline 拿到
+    /// `read timed out`，而不是永久阻塞。
+    #[test]
+    fn read_times_out_when_server_never_responds() {
+        let name = test_pipe_name("readtimeout");
+        let handler: Handler = Arc::new(|_| {
+            // 模拟 handler 挂死（线程随后随测试进程退出回收）。
+            thread::sleep(Duration::from_secs(10));
+            ok_value(serde_json::json!({}))
+        });
+        let (control, _join) = PipeServer::spawn(name.clone(), handler).unwrap();
+        let started = Instant::now();
+        let err = call(&name, &PipeRequest::Status, Duration::from_millis(500)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(450),
+            "must wait for deadline, got {elapsed:?}"
+        );
+        assert!(err.to_string().contains("read timed out"), "unexpected: {err}");
+        control.stop();
+    }
+
+    /// handler panic：catch_unwind 兜底返回错误响应，客户端与后续请求不受影响。
+    #[test]
+    fn panicking_handler_returns_error_response() {
+        let name = test_pipe_name("panic");
+        let handler: Handler = Arc::new(|_| panic!("boom"));
+        let (control, _join) = PipeServer::spawn(name.clone(), handler).unwrap();
+        for _ in 0..2 {
+            let response = call(&name, &PipeRequest::Status, Duration::from_secs(5)).unwrap();
+            assert_eq!(response["ok"], serde_json::Value::Bool(false));
+            assert!(response["error"].as_str().unwrap_or("").contains("internal server panic"));
+        }
         control.stop();
     }
 

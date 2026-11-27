@@ -4,8 +4,9 @@
 //! MVP 边界（spec：与 B1 公平对比）：
 //!
 //! * **CAS 复用 Git 对象库**：blob 已内容寻址且全局去重，不另建独立 CAS；
-//!   读取走常驻 `git cat-file --batch` 子进程（[`CatFile`]，Mutex 串行化
-//!   请求/响应，按 oid 取 blob）。
+//!   读取走常驻 `git cat-file --batch` 进程池（[`CatFile`]，默认 2 worker：
+//!   空闲管道复用 + 活跃上限 + Condvar 等待归还，同仓库多并发 hydrate 不
+//!   互相串行阻塞），按 oid 取 blob。
 //! * **虚拟命名空间 = 每 worktree 一份 manifest**：`git ls-tree -r -l -z
 //!   <commit>` 一次解析为 path → (oid, mode, size)（[`Manifest`]），派生目录
 //!   集合与每目录子项索引；打开 O(文件数)，之后 stat/list 纯内存查询。
@@ -40,7 +41,7 @@ pub mod manifest;
 pub mod markers;
 pub mod view;
 
-pub use cache::{CacheStatsSnapshot, GcReport, HydrationCache};
+pub use cache::{CachePin, CacheStatsSnapshot, GcReport, HydrationCache};
 pub use cat_file::{CatFile, CatFileStats};
 pub use index_seed::{
     SeedReport, STAT_CONFIG_KEYS, add_worktree_no_checkout, clear_skip_worktree, seed_skip_worktree,

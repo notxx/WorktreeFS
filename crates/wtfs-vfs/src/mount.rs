@@ -16,6 +16,8 @@
 //!   `RemoveMountPoint` 返回 ≠ 目录句柄全部关闭，删除在 FS 侧异步生效，
 //!   delete-pending 窗口内补建必失败（B070100 竞态）；补建重试，最终失败
 //!   升格为 error 日志，不再静默 warn。
+//! * 挂载点是**失效 junction**（上一次守护进程崩溃遗留，`read_dir` 失败
+//!   或为空）→ 先 `remove_dir` 自愈清理，再正常挂载。
 //! * 已存在且**非空** → 拒绝挂载（防误伤真实数据，spec §6.2"行为不稳定
 //!   退回盘符"的同类预案，M2 再验证 workspace 根场景）。
 //! * 不存在 → 直接挂载，卸载后由 [`MountedVolume`] 补建空目录。
@@ -33,7 +35,7 @@ use crate::registry::VfsRegistry;
 use crate::win::filetime_from_unix_ns;
 
 /// notify timer 轮询周期（毫秒）：变更事件的批量发布节奏。
-pub const NOTIFY_INTERVAL_MS: u32 = 500;
+pub const NOTIFY_INTERVAL_MS: u32 = 100;
 
 /// 等待旧 junction 目录消失的上限（B070100）：`RemoveMountPoint` 返回后
 /// WinFSP 侧的 `FILE_DELETE_ON_CLOSE` 删除仍可能未生效，delete-pending
@@ -132,6 +134,22 @@ fn restore_mount_point_dir(dir: &Path) -> std::io::Result<()> {
     Err(last_err.expect("at least one restore attempt"))
 }
 
+/// 挂载点是否为上次进程崩溃遗留的失效 junction：reparse point 且
+/// `read_dir` 失败或为空（活 junction 上的 WinFSP 视图至少会列出挂载内容；
+/// 判定失败时不误删，交给后续的非空拒绝逻辑兜底）。
+fn is_stale_junction(mount_point: &Path) -> bool {
+    let is_symlink = std::fs::symlink_metadata(mount_point)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_symlink {
+        return false;
+    }
+    match std::fs::read_dir(mount_point) {
+        Err(_) => true,
+        Ok(mut rd) => rd.next().is_none(),
+    }
+}
+
 /// 目录挂载到 `mount_point`。见模块文档的 WinFSP 目录挂载语义。
 ///
 /// 卷参数：512B 扇区 / 8 扇区块、255 组件长度、保留大小写 + Unicode、
@@ -144,6 +162,15 @@ pub fn mount_directory(
 ) -> winfsp::Result<MountedVolume> {
     // 加载 WinFSP DLL（PATH 或注册表安装目录；delayload 需要模块已驻留）。
     crate::win::ensure_winfsp_runtime()?;
+
+    // 上次守护进程崩溃遗留的失效 junction：自愈清理后按"不存在"继续。
+    if is_stale_junction(mount_point) {
+        tracing::warn!(
+            mount_point = %mount_point.display(),
+            "removing stale junction left behind by a crashed daemon"
+        );
+        std::fs::remove_dir(mount_point).map_err(FspError::from)?;
+    }
 
     // WinFSP 要求挂载点目录不存在（FILE_CREATE）：移除调用方预建的空目录。
     if mount_point.exists() {
@@ -164,20 +191,17 @@ pub fn mount_directory(
     // Tower 契约：卸载（或挂载失败）后必须留下真实的空
     // `<repo>/.tower/worktrees`，即使挂载前它并不存在。
     let restore = Some(mount_point.to_path_buf());
-    let needs_restore = true;
     match mount_inner(mount_point, registry, restore) {
         Ok(volume) => Ok(volume),
         Err(e) => {
             tracing::error!(mount_point = %mount_point.display(), error = %e, "mount failed");
             // 挂载失败：等 winfsp 侧 junction 消失（若已创建）后恢复调用方目录。
-            if needs_restore {
-                if let Err(e) = restore_mount_point_dir(mount_point) {
-                    tracing::error!(
-                        mount_point = %mount_point.display(),
-                        error = %e,
-                        "failed to restore the mount directory after a failed mount"
-                    );
-                }
+            if let Err(e) = restore_mount_point_dir(mount_point) {
+                tracing::error!(
+                    mount_point = %mount_point.display(),
+                    error = %e,
+                    "failed to restore the mount directory after a failed mount"
+                );
             }
             Err(e)
         }
@@ -210,7 +234,7 @@ fn mount_inner(
     let mut host: FileSystemHost<WtfsContext, FineGuard> =
         FileSystemHost::new_with_timer::<NotifyEvent, NOTIFY_INTERVAL_MS>(volume_params, context)?;
     host.mount(mount_point)?;
-    host.start_with_threads(0)?;
+    host.start_with_threads(registry.config().dispatcher_threads)?;
     Ok(MountedVolume {
         host: std::mem::ManuallyDrop::new(host),
         registry,
@@ -321,5 +345,29 @@ mod tests {
         assert!(err.to_string().contains("still a junction"), "error: {err}");
         assert!(is_junction(&mount), "junction must stay untouched");
         std::fs::remove_dir(&mount).expect("remove junction for cleanup");
+    }
+
+    #[test]
+    fn stale_junction_detection_matches_only_empty_or_unreadable_links() {
+        // 失效 junction（目标为空目录）→ 判定为 stale；含内容的 junction 与
+        // 真实目录 → 不判定（防误删活挂载/真实数据）。
+        let dir = tempfile::tempdir().unwrap();
+        let empty_target = dir.path().join("empty-target");
+        std::fs::create_dir(&empty_target).unwrap();
+        let stale = dir.path().join("stale");
+        make_junction(&stale, &empty_target);
+        assert!(is_stale_junction(&stale), "empty-target junction is stale");
+
+        let full_target = dir.path().join("full-target");
+        std::fs::create_dir(&full_target).unwrap();
+        std::fs::write(full_target.join("keep.txt"), b"x").unwrap();
+        let alive = dir.path().join("alive");
+        make_junction(&alive, &full_target);
+        assert!(!is_stale_junction(&alive), "non-empty junction is not stale");
+
+        let real = dir.path().join("real-dir");
+        std::fs::create_dir(&real).unwrap();
+        assert!(!is_stale_junction(&real), "real dir is never stale");
+        assert!(!is_stale_junction(&dir.path().join("missing")));
     }
 }

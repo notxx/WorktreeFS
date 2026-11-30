@@ -305,3 +305,103 @@ fn status_all_lists_live_daemons_json() {
     assert_eq!(value["ok"], Value::Bool(true), "{value}");
     assert!(value["daemons"].is_array(), "{value}");
 }
+
+#[test]
+fn fallback_git_worktree_is_recognized_and_removed_cleanly() {
+    let base = tempfile::tempdir().unwrap();
+    let repo = init_repo(base.path(), "fallback");
+    let store = base.path().join("store");
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let wt_path = repo.join(".tower").join("worktrees").join("wt-fallback");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/fallback",
+            wt_path.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    assert!(wt_path.join(".git").is_file());
+
+    // 其他仓库的伪造 .git 文件绝不能通过本仓校验。
+    let other = init_repo(base.path(), "other");
+    git(&other, &["config", "user.email", "test@example.com"]);
+    git(&other, &["config", "user.name", "Test"]);
+    std::fs::write(other.join("a.txt"), "x\n").unwrap();
+    git(&other, &["add", "a.txt"]);
+    git(&other, &["commit", "-q", "-m", "init"]);
+    let foreign_wt = repo.join(".tower").join("worktrees").join("wt-foreign");
+    git(
+        &other,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/foreign",
+            foreign_wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+
+    let status = run_wtfs_json(&[
+        "worktree-status",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--store-root",
+        store.to_str().unwrap(),
+        "--name",
+        "wt-fallback",
+        "--json",
+    ]);
+    assert_eq!(status["registered"], Value::Bool(true), "{status}");
+    assert_eq!(status["source"].as_str(), Some("git-fallback"), "{status}");
+
+    let foreign_status = run_wtfs_json(&[
+        "worktree-status",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--store-root",
+        store.to_str().unwrap(),
+        "--name",
+        "wt-foreign",
+        "--json",
+    ]);
+    assert_eq!(
+        foreign_status["registered"],
+        Value::Bool(false),
+        "{foreign_status}"
+    );
+    git(&other, &["worktree", "remove", "--force", foreign_wt.to_str().unwrap()]);
+
+    let (ok, out) = run_wtfs(&[
+        "worktree-remove",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--store-root",
+        store.to_str().unwrap(),
+        "--name",
+        "wt-fallback",
+    ]);
+    assert!(ok, "worktree-remove 必须清掉回退 git worktree: {out}");
+    assert!(!wt_path.exists(), "回退目录必须已删除");
+
+    let status_after = run_wtfs_json(&[
+        "worktree-status",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--store-root",
+        store.to_str().unwrap(),
+        "--name",
+        "wt-fallback",
+        "--json",
+    ]);
+    assert_eq!(status_after["registered"], Value::Bool(false), "{status_after}");
+}

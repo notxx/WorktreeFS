@@ -467,10 +467,11 @@ fn cmd_worktree_add(
     Ok(())
 }
 
-/// `wtfs worktree-remove`：先注销 CAS 视图，再删真实 worktree。
+/// `wtfs worktree-remove`：先注销 CAS 视图，再删真实 worktree（以及未挂载时
+/// 回退落在 `.tower/worktrees/<name>` 的普通 git worktree）。
 ///
 /// 删除失败绝不能虚报成功：重试等待句柄释放，兜底 `remove_dir_all` +
-/// prune，真实目录仍残留时以非零退出码报错。
+/// prune，目录仍残留时以非零退出码报错。
 fn cmd_worktree_remove(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow::Result<()> {
     ensure_valid_worktree_name(name)?;
     ensure_git(&cfg.repo_root)?;
@@ -492,24 +493,7 @@ fn cmd_worktree_remove(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
         eprintln!("wtfs: warning: {warning}");
     }
 
-    let mut removed = false;
-    for _ in 0..5 {
-        if git_run(
-            &cfg.repo_root,
-            &["worktree", "remove", "--force", &real.to_string_lossy()],
-        )
-        .is_ok()
-        {
-            removed = true;
-            break;
-        }
-        // 等待 WorktreeFS/编辑器等进程释放目录句柄。
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if !removed {
-        let _ = std::fs::remove_dir_all(&real);
-        let _ = git_run(&cfg.repo_root, &["worktree", "prune"]);
-    }
+    remove_git_worktree_dir(&cfg.repo_root, &real);
     if real.exists() {
         bail!(
             "real worktree still present after removal: {}{}",
@@ -519,6 +503,21 @@ fn cmd_worktree_remove(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
                 .map(|w| format!("; last cas error: {w}"))
                 .unwrap_or_default()
         );
+    }
+
+    let fallback = cfg.mount_point.join(name);
+    if !is_reparse_point(&cfg.mount_point) && fallback.exists() {
+        remove_git_worktree_dir(&cfg.repo_root, &fallback);
+        if fallback.exists() {
+            bail!(
+                "fallback worktree still present after removal: {}{}",
+                fallback.display(),
+                cas_warning
+                    .as_deref()
+                    .map(|w| format!("; last cas error: {w}"))
+                    .unwrap_or_default()
+            );
+        }
     }
 
     if as_json {
@@ -537,16 +536,43 @@ fn cmd_worktree_remove(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
     Ok(())
 }
 
+fn remove_git_worktree_dir(repo_root: &Path, target: &Path) {
+    let mut removed = false;
+    for _ in 0..5 {
+        if git_run(
+            repo_root,
+            &["worktree", "remove", "--force", &target.to_string_lossy()],
+        )
+        .is_ok()
+        {
+            removed = true;
+            break;
+        }
+        if !target.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !removed {
+        if target.exists() {
+            let _ = std::fs::remove_dir_all(target);
+        }
+        let _ = git_run(repo_root, &["worktree", "prune"]);
+    }
+}
+
 /// `wtfs worktree-status`：查询 worktree 是否已注册。
 ///
 /// daemon 在线时查路由（CAS/B1 都算注册）；离线时查 store 里的真实
-/// worktree。只有响应 ok 且仓库归属一致时才信 daemon 的路由表——跨仓
-/// 应答视同离线，绝不误报其他仓库的注册状态。给 Kimi Code 的 worktree
+/// worktree；挂载点未挂载时兜底识别回退到 `.tower/worktrees/<name>` 的
+/// 本仓普通 git worktree。只有响应 ok 且仓库归属一致时才信 daemon 的路由表
+/// ——跨仓应答视同离线，绝不误报其他仓库的注册状态。给 Kimi Code 的 worktree
 /// 校验用，避免它直接对虚拟路径做 realpath（WinFSP 目录挂载下 Node 原生
 /// realpath 返回 UNKNOWN）。
 fn cmd_worktree_status(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow::Result<()> {
     ensure_valid_worktree_name(name)?;
     let real = cfg.store_root.join("cas-wt").join(name);
+    let fallback = cfg.mount_point.join(name);
     let (registered, source) =
         match pipe::call_for_repo(
             &cfg.pipe_name,
@@ -558,9 +584,25 @@ fn cmd_worktree_status(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
                 let found = value["status"]["worktrees"]
                     .as_array()
                     .is_some_and(|ws| ws.iter().any(|w| w["name"].as_str() == Some(name)));
-                (found, "daemon")
+                if found || status_mounted(&value) || is_reparse_point(&cfg.mount_point) {
+                    (found, "daemon")
+                } else if is_registered_git_worktree(&cfg.repo_root, &fallback) {
+                    (true, "git-fallback")
+                } else {
+                    (false, "daemon")
+                }
             }
-            _ => (real.join(".git").is_file(), "offline"),
+            _ => {
+                if real.join(".git").is_file() {
+                    (true, "offline")
+                } else if !is_reparse_point(&cfg.mount_point)
+                    && is_registered_git_worktree(&cfg.repo_root, &fallback)
+                {
+                    (true, "git-fallback")
+                } else {
+                    (false, "offline")
+                }
+            }
         };
     if as_json {
         println!(
@@ -577,6 +619,36 @@ fn cmd_worktree_status(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
         println!("worktree {name}: registered={registered} ({source})");
     }
     Ok(())
+}
+
+fn is_registered_git_worktree(repo_root: &Path, worktree_path: &Path) -> bool {
+    if !worktree_path.join(".git").is_file() {
+        return false;
+    }
+    let Ok(git_dir_raw) = git_output(worktree_path, &["rev-parse", "--git-dir"]) else {
+        return false;
+    };
+    let Ok(common_dir_raw) = git_output(repo_root, &["rev-parse", "--git-common-dir"]) else {
+        return false;
+    };
+    let git_dir = PathBuf::from(git_dir_raw.trim());
+    let git_dir = if git_dir.is_absolute() {
+        git_dir
+    } else {
+        worktree_path.join(git_dir)
+    };
+    if !git_dir.is_dir() {
+        return false;
+    }
+    let common_dir = PathBuf::from(common_dir_raw.trim());
+    let common_dir = if common_dir.is_absolute() {
+        common_dir
+    } else {
+        repo_root.join(common_dir)
+    };
+    let admin_root = config::normalize_root(&common_dir.join("worktrees"));
+    let resolved = config::normalize_root(&git_dir);
+    resolved.starts_with(&format!("{admin_root}/"))
 }
 
 /// 启动即失败：git 缺失或仓库无效时，不再等到第一次 spawn git 才报错。

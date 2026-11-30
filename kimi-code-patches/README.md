@@ -19,9 +19,29 @@ kimi --version
 node -p "require('<包目录>/package.json').version"
 ```
 
+## 2.8.1
+
+目标文件（mise 安装，`latest` 是 2.8.1 的符号链接）：
+
+```
+C:\Users\notxx\AppData\Local\mise\installs\npm-moonshot-ai-kimi-code\latest\node_modules\@moonshot-ai\kimi-code\dist\main.mjs
+```
+
+补丁内容：
+
+- 与 `2.5.0` 同构的 `protocol/git.ts` 修改（平移至 `264467` 行）：`wtfsBackendFor` / `wtfsRun` / `wtfsName` / `wtfsLeftovers`、`worktreeAdd` / `worktreeAddNewBranch` / `worktreeRemove`、`isRegisteredWorktree` + `realpathOrResolve`、`windowsHide: true`。
+- `HostFileSystem.realpath`（`1562` 行）：捕获 WinFSP 目录挂载下 libuv 异步 `realpath` 抛出的 `UNKNOWN` 错误并回退到 `fs.realpathSync`，兜住只读 Bash 免审批路径校验与 Web 文件树/预览。
+
+`sha256.txt`：
+
+- pristine：`8239be59316fde21d7fb24d9bfffab934033d0c6f21c0a5d9e3be3fa774a3ec4`
+- patched：`6a7b7456eba8cd9dd6ec9cab9710fdebcb3bdaae7d9e4e053ef3b423c7c0a5d9`
+
+应用 / 恢复命令与下方 `2.5.0` 相同（将补丁路径换为 `kimi-code-patches/2.8.1/wtfs-backend.patch`）。
+
 ## 2.5.0
 
-目标文件（mise 安装，`latest` 是 2.5.0 的符号链接）：
+目标文件（mise 旧版本目录 `2.5.0`）：
 
 ```
 C:\Users\notxx\AppData\Local\mise\installs\npm-moonshot-ai-kimi-code\latest\node_modules\@moonshot-ai\kimi-code\dist\main.mjs

@@ -5,6 +5,7 @@
 //! 针对参数匹配 `git worktree add|remove` 且目标位于 `*/.tower/worktrees/wt-*`
 //! 的拦截转调 `wtfs` 逻辑按规格 §3.6 在 M4 实现。
 
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,23 +25,27 @@ fn main() {
     }
 }
 
-/// 在 PATH 中查找真实 `git`：跳过当前可执行文件所在目录，避免 shim 以 `git`
-/// 为名（含软链）安装时递归转发到自身。
+/// 在 PATH 中查找真实 `git`：凡与当前可执行文件为同一文件的候选（含经符号链接
+/// 以 `git` 为名安装的场景）一律跳过，避免自递归 exec 死循环（P2-3）。
 fn real_git() -> Option<PathBuf> {
-    let self_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let self_exe = std::env::current_exe().ok()?;
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        if Some(&dir) == self_dir.as_ref() {
-            continue;
-        }
         let candidate = dir.join("git");
-        if is_executable_file(&candidate) {
+        if is_executable_file(&candidate) && !is_same_file(&candidate, &self_exe) {
             return Some(candidate);
         }
     }
     None
+}
+
+/// 以 `(dev, ino)` 判断两路径是否同一文件：`metadata` 跟随符号链接，
+/// 因此 `binA/git -> binB/wtfs-git-shim` 这类软链安装也能正确识别。
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(meta_a), Ok(meta_b)) => meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino(),
+        _ => false,
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {

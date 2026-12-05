@@ -13,5 +13,8 @@ path = "src/main.rs"
 [dependencies]
 # M1 占位实现只用标准库 execvp 转发，不引入任何外部依赖。
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

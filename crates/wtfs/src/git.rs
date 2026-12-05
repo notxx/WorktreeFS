@@ -79,8 +79,9 @@ pub fn git_command() -> Command {
 /// 带超时地执行给定 [`Command`]，stdout/stderr 由独立线程并发排空后采集返回。
 ///
 /// - stdin 置为 null，杜绝子进程意外等待交互输入；
-/// - 超时到达时 SIGKILL 子进程（管道随即 EOF、读线程退出）并返回
-///   [`WtfsError::GitTimeout`]；
+/// - 超时到达时 SIGKILL 子进程并返回 [`WtfsError::GitTimeout`]；此时**不等待**
+///   排空线程退出——孙进程（shell 别名、hook、ssh/凭据助手）可能继承了管道写端，
+///   阻塞 join 会被其挂死，故直接 detach 排空线程立即返回；
 /// - stdout/stderr 已自动置为 piped，由本函数接管。
 pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<GitOutput> {
     let display = command_display(&cmd);
@@ -116,8 +117,10 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<G
                 if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    // 不 join：孙进程（shell 别名/hook/凭据助手）可能仍持有管道写端，
+                    // join 会无限阻塞；detach 排空线程立即返回（P2-1）。
+                    drop(stdout_reader);
+                    drop(stderr_reader);
                     return Err(WtfsError::GitTimeout {
                         command: display,
                         timeout_secs: timeout.as_secs(),
@@ -128,8 +131,8 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<G
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(WtfsError::Io(err));
             }
         }
@@ -210,19 +213,22 @@ pub fn preflight_git() -> Result<PathBuf> {
 
 /// 归一调用目录：在子目录或 linked worktree 内调用均解析到主仓工作根与
 /// `git_common_dir`。非 Git 仓库返回 [`WtfsError::NotARepository`]。
+///
+/// `main_root` 推导（P2-2）：`--git-common-dir` 恰以 `.git` 结名结尾（常规布局）
+/// 时取其父目录；`--separate-git-dir` 布局向上找 `.git` 指针文件指向 common_dir
+/// 的目录；其余（submodule 等）回退 `--show-toplevel`。
 pub fn main_repo_root(cwd: &Path) -> Result<RepoLayout> {
-    git_run(
+    let top = git_output(
         &["rev-parse", "--show-toplevel"],
         Some(cwd),
         DEFAULT_GIT_TIMEOUT,
     )
-    .map_err(|err| {
-        match err {
-            // `fatal: not a git repository ...`
-            WtfsError::GitFailed { .. } => WtfsError::NotARepository(cwd.to_path_buf()),
-            other => other,
-        }
+    .map_err(|err| match err {
+        // `fatal: not a git repository ...`
+        WtfsError::GitFailed { .. } => WtfsError::NotARepository(cwd.to_path_buf()),
+        other => other,
     })?;
+    let top = crate::fs_ops::normalize_path(Path::new(top.as_str()));
     let common_dir = git_output(
         &["rev-parse", "--git-common-dir"],
         Some(cwd),
@@ -236,16 +242,58 @@ pub fn main_repo_root(cwd: &Path) -> Result<RepoLayout> {
         cwd.join(common_dir_raw)
     };
     let common_dir = crate::fs_ops::normalize_path(&common_dir);
-    let main_root = main_root_from_common_dir(&common_dir).ok_or_else(|| {
-        WtfsError::Other(format!(
-            "无法从 git common dir 推断主仓根: {}",
-            common_dir.display()
-        ))
-    })?;
+    let main_root = resolve_main_root(&common_dir, &top);
     Ok(RepoLayout {
         main_root,
         git_common_dir: common_dir,
     })
+}
+
+/// `main_root` 推导（P2-2）：`--git-common-dir` 恰以 `.git` 结名结尾（常规布局，
+/// 含从 linked worktree 调用）时取其父目录；`--separate-git-dir` 布局沿 top 向上
+/// 找 `.git` 指针文件指向 common_dir 的目录；submodule 等最终兜底 `--show-toplevel`。
+///
+/// 注意不能用 `git worktree list` 首条兜底：实测 git 2.47 在 `--separate-git-dir`
+/// 布局下会把 gitdir 本身报告为主 worktree 路径（而非工作树根），恰好得到错误答案。
+fn resolve_main_root(common_dir: &Path, top: &Path) -> PathBuf {
+    if common_dir.file_name() == Some(OsStr::new(".git")) {
+        if let Some(parent) = common_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    if let Some(root) = main_root_from_gitdir_pointer(top, common_dir) {
+        return root;
+    }
+    top.to_path_buf()
+}
+
+/// 沿 `start` 向上寻找 `.git` 指针文件内容恰好指向 `common_dir` 的目录
+/// （`--separate-git-dir` 布局下主仓根的特征；linked worktree 的指针指向
+/// `<common>/worktrees/<id>`，会被跳过，继续向上找到主仓根）。
+fn main_root_from_gitdir_pointer(start: &Path, common_dir: &Path) -> Option<PathBuf> {
+    let mut current = Some(start);
+    while let Some(dir) = current {
+        let dot_git = dir.join(".git");
+        if dot_git.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&dot_git) {
+                if let Some(rest) = content.trim().strip_prefix("gitdir:") {
+                    let referenced_raw = PathBuf::from(rest.trim());
+                    let referenced = if referenced_raw.is_absolute() {
+                        referenced_raw
+                    } else {
+                        dir.join(referenced_raw)
+                    };
+                    if crate::fs_ops::normalize_path(&referenced) == common_dir {
+                        return Some(dir.to_path_buf());
+                    }
+                }
+            }
+        }
+        current = dir.parent();
+    }
+    None
 }
 
 /// 查询仓库哈希算法（`git rev-parse --show-object-format`）：`sha1` 或 `sha256`。
@@ -370,16 +418,6 @@ fn is_executable_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn main_root_from_common_dir(common_dir: &Path) -> Option<PathBuf> {
-    // 常规布局：common dir 恒为 `<main_root>/.git`（或 `*.git`），主仓根即其父目录。
-    let name = common_dir.file_name()?.to_str()?;
-    if name == ".git" || name.ends_with(".git") {
-        common_dir.parent().map(Path::to_path_buf)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,13 +468,16 @@ mod tests {
     #[test]
     fn git_timeout_kills_slow_command() {
         let (_dir, repo) = init_temp_repo();
-        // shell 别名（`!` 前缀）执行 sleep，制造必然超时的受控调用。
+        // shell 别名（`!` 前缀）执行 sleep，制造必然超时的受控调用；孙进程 `sleep`
+        // 会持有管道写端，超时分支若阻塞 join 排空线程将被拖满 0.5s（P2-1）。
+        let started = Instant::now();
         let err = git_run(
             &["-c", "alias.wtfs-slow=!sleep 0.5", "wtfs-slow"],
             Some(&repo),
             Duration::from_millis(80),
         )
         .unwrap_err();
+        let elapsed = started.elapsed();
         assert!(
             matches!(
                 err,
@@ -446,6 +487,10 @@ mod tests {
                 }
             ),
             "实际错误: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "超时分支应在 200ms 内返回，实际 {elapsed:?}"
         );
     }
 
@@ -472,6 +517,75 @@ mod tests {
         // 在主仓根调用同样归一。
         let layout = main_repo_root(&repo).unwrap();
         assert_eq!(layout.main_root, repo);
+    }
+
+    /// 建一个 `--separate-git-dir` 仓库（gitdir 名可带/不带 `.git` 后缀）。
+    fn init_repo_with_separate_gitdir(dir: &Path, repo_name: &str, gitdir_name: &str) -> PathBuf {
+        let repo = dir.join(repo_name);
+        let sep = dir.join(gitdir_name);
+        git_run(
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                sep.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        git_run(
+            &[
+                "-c",
+                "user.email=wtfs-test@example.invalid",
+                "-c",
+                "user.name=wtfs-test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            Some(&repo),
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        repo
+    }
+
+    #[test]
+    fn main_repo_root_with_separate_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        // 同时覆盖不带 `.git` 后缀与带 `xxx.git` 后缀的分离 gitdir（P2-2）。
+        for (repo_name, gitdir_name) in [("repo-a", "sep-gitdir"), ("repo-b", "sep2.git")] {
+            let repo = init_repo_with_separate_gitdir(dir.path(), repo_name, gitdir_name);
+            let sep = dir.path().join(gitdir_name);
+            let layout = main_repo_root(&repo).unwrap();
+            assert_eq!(layout.main_root, repo, "gitdir={gitdir_name}");
+            assert_eq!(
+                layout.git_common_dir,
+                crate::fs_ops::normalize_path(&sep),
+                "gitdir={gitdir_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn main_repo_root_from_linked_worktree_with_separate_git_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = init_repo_with_separate_gitdir(dir.path(), "repo", "sep3.git");
+        let sep = dir.path().join("sep3.git");
+        git_run(
+            &["worktree", "add", "--detach", "wt", "HEAD"],
+            Some(&repo),
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        let layout = main_repo_root(&repo.join("wt")).unwrap();
+        assert_eq!(layout.main_root, repo);
+        assert_eq!(layout.git_common_dir, crate::fs_ops::normalize_path(&sep));
     }
 
     #[test]

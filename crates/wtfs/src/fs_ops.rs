@@ -489,27 +489,48 @@ mod tests {
     }
 
     #[test]
-    fn fs_type_name_maps_known_magics() {
-        assert_eq!(fs_type_name(Path::new("/tmp")).as_deref(), Some("tmpfs"));
-        let here = fs_type_name(Path::new("."));
-        assert!(here.is_some(), "工作区文件系统应可识别");
-        assert!(
-            COW_FS_TYPES.contains(&here.as_deref().unwrap()),
-            "facts 记录工作区为 XFS(reflink)，实际: {here:?}"
-        );
+    fn fs_type_name_returns_some_for_existing_paths() {
+        // 不对宿主分区类型做硬编码假设（ext4 宿主机上工作区同样合法，P2-4）。
+        for path in [Path::new("."), Path::new("/tmp")] {
+            let name = fs_type_name(path).expect("已存在路径应能识别文件系统类型");
+            assert!(!name.is_empty(), "{path:?}: {name:?}");
+            assert_eq!(name, name.to_lowercase());
+        }
     }
 
     #[test]
     fn fs_magic_name_table() {
-        assert_eq!(fs_magic_name(0x58465342), Some("xfs"));
-        assert_eq!(fs_magic_name(0x9123683e), Some("btrfs"));
-        assert_eq!(fs_magic_name(0xca451a4e), Some("bcachefs"));
-        assert_eq!(fs_magic_name(0xef53), Some("ext4"));
-        assert_eq!(fs_magic_name(0x01021994), Some("tmpfs"));
-        assert_eq!(fs_magic_name(0x794c7630), Some("overlayfs"));
-        assert_eq!(fs_magic_name(0x6969), Some("nfs"));
-        assert_eq!(fs_magic_name(0x65735546), Some("fuse"));
-        assert_eq!(fs_magic_name(0xdeadbeef), None);
+        // 纯函数覆盖：magic → 名称映射表逐一核对全部已知常量。
+        assert_eq!(fs_magic_name(XFS_SUPER_MAGIC), Some("xfs"));
+        assert_eq!(fs_magic_name(BTRFS_SUPER_MAGIC), Some("btrfs"));
+        assert_eq!(fs_magic_name(BCACHEFS_SUPER_MAGIC), Some("bcachefs"));
+        assert_eq!(fs_magic_name(EXT234_SUPER_MAGIC), Some("ext4"));
+        assert_eq!(fs_magic_name(TMPFS_MAGIC), Some("tmpfs"));
+        assert_eq!(fs_magic_name(OVERLAYFS_SUPER_MAGIC), Some("overlayfs"));
+        assert_eq!(fs_magic_name(NFS_SUPER_MAGIC), Some("nfs"));
+        assert_eq!(fs_magic_name(FUSE_SUPER_MAGIC), Some("fuse"));
+        assert_eq!(fs_magic_name(SQUASHFS_MAGIC), Some("squashfs"));
+        assert_eq!(fs_magic_name(ZFS_SUPER_MAGIC), Some("zfs"));
+        assert_eq!(fs_magic_name(0xdead_beef), None);
+        // COW_FS_TYPES 与映射表保持一致。
+        let known: Vec<&str> = [
+            XFS_SUPER_MAGIC,
+            BTRFS_SUPER_MAGIC,
+            BCACHEFS_SUPER_MAGIC,
+            EXT234_SUPER_MAGIC,
+            TMPFS_MAGIC,
+            OVERLAYFS_SUPER_MAGIC,
+            NFS_SUPER_MAGIC,
+            FUSE_SUPER_MAGIC,
+            SQUASHFS_MAGIC,
+            ZFS_SUPER_MAGIC,
+        ]
+        .iter()
+        .map(|&magic| fs_magic_name(magic).expect("已知 magic 必须有名称"))
+        .collect();
+        for cow in COW_FS_TYPES {
+            assert!(known.contains(&cow), "{cow} 应在映射表中");
+        }
     }
 
     #[test]

@@ -503,6 +503,9 @@ dependencies = [
 [[package]]
 name = "wtfs-git-shim"
 version = "0.1.0"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "zmij"

@@ -597,6 +597,11 @@ mod tests {
     #[test]
     fn concurrent_build_tolerated_without_errors() {
         let base = cow_tempdir();
+        // 非 CoW 宿主机上 FICLONE 必然失败（与并发瞬态容错无关），提前返回
+        // 保证本测试在任意文件系统上可移植。
+        if !cow_available(base.path()) {
+            return;
+        }
         let repo = init_repo_with_ignore(base.path(), "repo", "/target\n");
         let target = repo.join("target");
         fs::create_dir_all(&target).unwrap();
@@ -670,51 +675,12 @@ mod tests {
         assert!(!dst.join("target").exists());
     }
 
-    /// 环境变量入口的串行化互斥（进程级 env 是全局的）。
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn env_vars_drive_warmup_artifacts() {
-        let guard = ENV_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let base = cow_tempdir();
-        let repo = init_repo_with_ignore(base.path(), "repo", "/target\n/node_modules\n");
-        fs::create_dir_all(repo.join("target")).unwrap();
-        write_file(&repo.join("target/x.bin"), b"x");
-        fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
-        write_file(&repo.join("node_modules/pkg/y.bin"), b"y");
-
-        // WTFS_WARMUP=0 → 完全跳过。
-        // SAFETY: 单线程互斥下修改进程环境；测试结束恢复原状。
-        unsafe { std::env::set_var("WTFS_WARMUP", "0") };
-        let dst = base.path().join("wt-off");
-        fs::create_dir_all(&dst).unwrap();
-        let (warmed, stats) = warmup_artifacts(&repo, &dst);
-        assert!(warmed.is_empty());
-        assert_eq!(stats, WarmupStats::default());
-        assert!(!dst.join("target").exists());
-
-        // WTFS_WARMUP_DIRS=target → 只预热 target，忽略默认白名单其余项。
-        // SAFETY: 同上，互斥保护。
-        unsafe {
-            std::env::remove_var("WTFS_WARMUP");
-            std::env::set_var("WTFS_WARMUP_DIRS", "target");
-        }
-        let dst2 = base.path().join("wt-dirs");
-        fs::create_dir_all(&dst2).unwrap();
-        let (warmed, stats) = warmup_artifacts(&repo, &dst2);
-        assert_eq!(warmed, vec!["target".to_owned()]);
-        assert!(
-            !dst2.join("node_modules").exists(),
-            "覆盖后默认白名单其余项不预热"
-        );
-        assert!(stats.files_cloned >= 1 || stats.files_failed >= 1);
-
-        // SAFETY: 恢复环境，避免影响其他测试。
-        unsafe { std::env::remove_var("WTFS_WARMUP_DIRS") };
-        drop(guard);
-    }
+    // 环境变量入口 `warmup_artifacts` 本身只是读取 `WTFS_WARMUP` /
+    // `WTFS_WARMUP_DIRS` 后转发 `warmup_artifacts_with_config`：解析逻辑已由
+    // `env_flag_parsing` / `env_dirs_parsing_overrides_and_rejects_traversal`
+    // 纯函数测试覆盖。Rust 2024 下 `unsafe std::env::set_var/remove_var` 与
+    // 并行测试中 `git::git_command()` 的 `vars_os()` 并发读写进程 environ
+    // 存在 UB/flake 风险（Reviewer P2-2），故不再提供 env 集成测试。
 
     fn set_permissions(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();

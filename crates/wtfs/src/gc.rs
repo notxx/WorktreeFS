@@ -41,7 +41,7 @@ pub struct GcContext<'a> {
     pub max_age: Duration,
 }
 
-/// 产出清理计划（只读，不删除任何文件、不加锁）。
+/// 产出清理计划（不删除任何文件，仅对 `.tmp-*` 短暂试锁探测是否在构建中）。
 ///
 /// 步骤（规格 §3.5）：
 /// 1. 扫描 `mount_point`（不存在视为空）：仅检查 `wt-` 前缀的一级条目，
@@ -250,10 +250,11 @@ fn tmp_dir_is_building(store_root: &Path, name: &OsStr) -> bool {
         .join(LOCKS_DIR)
         .join(format!("template-{commit}.lock"));
     match FileLock::try_acquire_exclusive(&lock_path) {
-        // 我们抢到了锁 → 无人构建（guard 随即释放）；失败 → 保守视为构建中。
+        // 我们抢到了锁 → 无人构建（guard 随即释放）；探测失败（如锁路径异常）
+        // 保守视为正在构建，绝不误删。
         Ok(Some(_guard)) => false,
         Ok(None) => true,
-        Err(_) => false,
+        Err(_) => true,
     }
 }
 
@@ -565,6 +566,36 @@ mod tests {
         );
         assert_eq!(report.removed_tmp_dirs, 0);
         assert!(tmp_dir.exists(), "正在构建的 .tmp-* 必须保留");
+    }
+
+    #[test]
+    fn lock_probe_error_keeps_tmp_dir() {
+        let (_guard, repo) = init_gc_repo();
+        let paths = ctx_paths(&repo);
+        let tmp_sha = fake_sha(0x3c);
+        let tmp_dir = paths
+            .store_root
+            .join("templates")
+            .join(format!(".tmp-5-{tmp_sha}"));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        // 将 template-<commit>.lock 占为目录：open(O_CREAT|O_RDWR) 对目录返回
+        // EISDIR，使 try_acquire_exclusive 探测失败 → 必须保守视为正在构建，
+        // 绝不把该 .tmp-* 划入清理计划（gc.lock 本身在 locks/ 目录下不受影响）。
+        let lock_as_dir = paths
+            .store_root
+            .join("locks")
+            .join(format!("template-{tmp_sha}.lock"));
+        fs::create_dir_all(&lock_as_dir).unwrap();
+
+        let ctx = gc_ctx(&repo, &paths, Duration::from_secs(DAY_SECS as u64));
+        let (gc_plan, report) = run_gc(&ctx, false).unwrap();
+        assert!(
+            gc_plan.stale_tmp_dirs.is_empty(),
+            "探测失败不得划入清理计划: {:?}",
+            gc_plan.stale_tmp_dirs
+        );
+        assert_eq!(report.removed_tmp_dirs, 0);
+        assert!(tmp_dir.exists(), "探测失败的 .tmp-* 必须保守保留");
     }
 
     #[test]

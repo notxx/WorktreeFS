@@ -1,0 +1,17 @@
+[package]
+name = "wtfs-git-shim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WorktreeFS 的 PATH 前置 git 透明包装：M1 为最小 exec 转发占位，M4 实现完整拦截"
+
+[[bin]]
+name = "wtfs-git-shim"
+path = "src/main.rs"
+
+[dependencies]
+# M1 占位实现只用标准库 execvp 转发，不引入任何外部依赖。
+
+[lints]
+workspace = true

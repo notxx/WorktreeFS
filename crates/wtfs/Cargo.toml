@@ -1,0 +1,31 @@
+[package]
+name = "wtfs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WorktreeFS Linux 原生 CoW（FICLONE reflink）worktree 加速工具：核心库与 wtfs CLI"
+
+[lib]
+name = "wtfs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wtfs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+rayon.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

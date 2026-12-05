@@ -401,7 +401,10 @@ fn is_registered_cow_worktree(wt_path: &Path, git_common_dir: &Path) -> bool {
     else {
         return false;
     };
-    canon_dir.starts_with(canon_common.join("worktrees"))
+    // 严格位于 `<git_common_dir>/worktrees/` **之下**：`.git` 指针若错误直接
+    // 指向 worktrees 管理目录本身，绝不能误判为已注册。
+    let admin_root = canon_common.join("worktrees");
+    canon_dir != admin_root && canon_dir.starts_with(&admin_root)
 }
 
 /// `git worktree remove --force` 重试 + `remove_dir_all` 兜底 + `prune`
@@ -872,5 +875,67 @@ mod tests {
         std::fs::write(orphan.join("data"), b"x").unwrap();
         worktree_remove(&repo, "wt-orphan").unwrap();
         assert_gone(&repo, "wt-orphan");
+    }
+
+    /// `.git` 指针错误直接指向 `<git_common_dir>/worktrees` 管理目录本身时，
+    /// 绝不能因路径前缀恰好相等而误判为已注册（严格子目录校验的边界）。
+    #[test]
+    fn is_registered_rejects_gitdir_equal_to_admin_root() {
+        let dir = cow_tempdir("admin-root-boundary");
+        let repo = init_repo(dir.path(), "repo");
+        let (common, _store) = layout(&repo);
+        let mount = repo.join(".tower/worktrees");
+        std::fs::create_dir_all(&mount).unwrap();
+
+        // 正向对照：真实 linked worktree（gitdir 为 <common>/worktrees/<id>）仍注册。
+        let real = mount.join("wt-real");
+        git_run(
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                real.to_str().unwrap(),
+                "HEAD",
+            ],
+            Some(&repo),
+        );
+        let status = worktree_status(&repo, &common, "wt-real").unwrap();
+        assert!(status.registered);
+
+        // 边界：把 <common>/worktrees 本身构造成完整 gitdir（HEAD + objects/refs
+        // 复用主仓），并让 wt-boundary/.git 指针直接指向它。
+        let admin_root = common.join("worktrees");
+        std::os::unix::fs::symlink(common.join("objects"), admin_root.join("objects")).unwrap();
+        std::os::unix::fs::symlink(common.join("refs"), admin_root.join("refs")).unwrap();
+        std::fs::write(admin_root.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let boundary = mount.join("wt-boundary");
+        std::fs::create_dir_all(&boundary).unwrap();
+        std::fs::write(
+            boundary.join(".git"),
+            format!("gitdir: {}", admin_root.display()),
+        )
+        .unwrap();
+        // 测试前提：git 确实接受该指针，且把 gitdir 解析为管理目录本身
+        //（若 git 拒绝该指针，rev-parse 失败即自然未注册，本测试无从验证边界）。
+        let resolved = git::git_output(
+            &["rev-parse", "--git-dir"],
+            Some(&boundary),
+            git::DEFAULT_GIT_TIMEOUT,
+        )
+        .expect("git 必须接受指向 <common>/worktrees 本身的 .git 指针");
+        let mut resolved = PathBuf::from(resolved);
+        if !resolved.is_absolute() {
+            resolved = boundary.join(resolved);
+        }
+        assert_eq!(
+            resolved.canonicalize().unwrap(),
+            admin_root.canonicalize().unwrap(),
+            "git 应把 .git 指针解析为 <common>/worktrees 本身"
+        );
+        let status = worktree_status(&repo, &common, "wt-boundary").unwrap();
+        assert!(
+            !status.registered,
+            "gitdir 恰为 <common>/worktrees 本身绝不能误判为已注册"
+        );
     }
 }

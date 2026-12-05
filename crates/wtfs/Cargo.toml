@@ -15,7 +15,6 @@ name = "wtfs"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 rayon.workspace = true
 rustix.workspace = true

@@ -9,8 +9,8 @@
 //! - [`Cmd::WorktreeAdd`] / [`Cmd::WorktreeRemove`] / [`Cmd::WorktreeStatus`]：
 //!   Kimi Code 补丁调用的四条核心契约（`--json` 输出纯 JSON，字段与 master 一致）；
 //! - [`Cmd::Status`] / [`Cmd::Gc`]：`--repo` 可省略（缺省从 cwd 解析，仓库外
-//!   返回 `{"ok": true, "repos": []}` 不报错）；`--all` 在 Linux 单机单仓语义下
-//!   与单仓一致；
+//!   `--json` 返回 `{"ok": true, "repos": []}`、文本模式打印 `no git repository`
+//!   不报错）；`--all` 在 Linux 单机单仓语义下与单仓一致；
 //! - [`Cmd::Template`]：`create|update --base <ref>` 预建/刷新 CoW 模板；
 //! - [`Cmd::Mount`] / [`Cmd::Unmount`]：幂等兼容——Linux 无守护进程，`mount`
 //!   带 `--base` 时预热模板，其余一律 no-op 返回成功。
@@ -401,7 +401,7 @@ fn cmd_worktree_status(cli: &Cli, name: &str) -> Result<()> {
 }
 
 /// `wtfs status` 输出的活跃 worktree 条目。
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 struct StatusWorktree {
     name: String,
     path: PathBuf,
@@ -428,7 +428,23 @@ fn active_worktrees(layout: &git::RepoLayout) -> Result<Vec<StatusWorktree>> {
     let mount = layout.main_root.join(".tower").join("worktrees");
     let mut out = Vec::new();
     for entry in git::list_worktrees(&layout.main_root)? {
-        let Ok(relative) = entry.path.strip_prefix(&mount) else {
+        // 主仓路径含符号链接时，git 登记路径与 mount 拼接路径可能文本不同：
+        // 先按原文匹配，失败后 canonicalize 双方兜底再匹配（与
+        // gc.rs::is_registered 同语义），避免漏报活跃 wt-* worktree。
+        // canon 绑定须活过匹配结果的使用（借用外提至循环体作用域）。
+        let canon_mount;
+        let canon_path;
+        let relative = if let Ok(relative) = entry.path.strip_prefix(&mount) {
+            Some(relative)
+        } else {
+            canon_mount = mount.canonicalize().ok();
+            canon_path = entry.path.canonicalize().ok();
+            let (Some(canon_mount), Some(canon_path)) = (&canon_mount, &canon_path) else {
+                continue;
+            };
+            canon_path.strip_prefix(canon_mount).ok()
+        };
+        let Some(relative) = relative else {
             continue;
         };
         if relative.as_os_str().is_empty() || relative.components().count() != 1 {
@@ -449,17 +465,30 @@ fn active_worktrees(layout: &git::RepoLayout) -> Result<Vec<StatusWorktree>> {
     Ok(out)
 }
 
-/// `wtfs status [--all]`：Linux 单机单仓——`--all` 在仓内与单仓一致，仓外
-/// （含 cwd 不可解析）返回 `{"ok": true, "repos": []}` 不报错。
+/// `wtfs status [--all]`：Linux 单机单仓——`--all` 在仓内与单仓一致。仓外
+/// （含 cwd 不可解析）不报错：`--json` 返回 `{"ok": true, "repos": []}`，
+/// 文本模式打印 `no git repository`。
 fn cmd_status(cli: &Cli, _all: bool) -> Result<()> {
     let Some(layout) = resolve_repo(cli.repo.as_deref())? else {
-        println!("{}", serde_json::json!({ "ok": true, "repos": [] }));
+        if cli.json {
+            println!("{}", serde_json::json!({ "ok": true, "repos": [] }));
+        } else {
+            println!("no git repository");
+        }
         return Ok(());
     };
     let detect = probe::detect(Some(&layout.main_root), cli.store_root.as_deref());
-    let store_root = resolve_validated_store_root(&layout, cli.store_root.as_deref())?;
+    // 只做路径解析、不做同盘校验（与 Windows `master` 契约一致）：显式跨盘
+    // `--store-root` 不报错退出，而是如实展示 detect 的 supported/reason。
+    let store_root = probe::resolve_store_root(
+        &layout.main_root,
+        &layout.git_common_dir,
+        cli.store_root.as_deref(),
+    )?;
+    // store 不可达（跨盘/无权限）时模板列表置空，不阻断状态展示。
     let templates = TemplatePool::new(&layout.main_root, &layout.git_common_dir, &store_root)
-        .list_templates()?;
+        .list_templates()
+        .unwrap_or_default();
     let report = StatusReport {
         ok: true,
         repo_root: layout.main_root.clone(),
@@ -505,7 +534,8 @@ fn cmd_status(cli: &Cli, _all: bool) -> Result<()> {
 }
 
 /// `wtfs gc [--dry-run] [--max-age-days 7] [--all]`：`--all` 与 `--store-root`
-/// 同时传入保持与 Windows `master` 一致报错；仓外返回空集合不报错。
+/// 同时传入保持与 Windows `master` 一致报错。仓外不报错：`--json` 返回
+/// `{"ok": true, "repos": []}`，文本模式打印 `no git repository`。
 fn cmd_gc(cli: &Cli, dry_run: bool, max_age_days: u64, all: bool) -> Result<()> {
     if all && cli.store_root.is_some() {
         return Err(WtfsError::Other(
@@ -514,7 +544,11 @@ fn cmd_gc(cli: &Cli, dry_run: bool, max_age_days: u64, all: bool) -> Result<()> 
         ));
     }
     let Some(layout) = resolve_repo(cli.repo.as_deref())? else {
-        println!("{}", serde_json::json!({ "ok": true, "repos": [] }));
+        if cli.json {
+            println!("{}", serde_json::json!({ "ok": true, "repos": [] }));
+        } else {
+            println!("no git repository");
+        }
         return Ok(());
     };
     let store_root = resolve_validated_store_root(&layout, cli.store_root.as_deref())?;
@@ -627,4 +661,69 @@ fn cmd_unmount(cli: &Cli) -> Result<()> {
         println!("unmounted (mode=cow, idempotent no-op)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 主仓路径经符号链接访问时（如 `/tmp/link -> /real/repo`），git 登记的
+    /// worktree 路径是真实路径，与 `<symlink_main_root>/.tower/worktrees` 文本
+    /// 不同——必须靠 canonicalize 兜底匹配，否则活跃 wt-* worktree 被漏报。
+    #[test]
+    fn active_worktrees_matches_through_symlinked_main_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-repo");
+        std::fs::create_dir_all(&real).unwrap();
+        git::git_run(
+            &["init", "-q", "-b", "main", real.to_str().unwrap()],
+            None,
+            git::DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        git::git_run(
+            &[
+                "-c",
+                "user.email=wtfs-test@example.invalid",
+                "-c",
+                "user.name=wtfs-test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            Some(&real),
+            git::DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        // 以真实路径注册 worktree（git 登记路径 = 真实路径）。
+        let mount = real.join(".tower").join("worktrees");
+        std::fs::create_dir_all(&mount).unwrap();
+        let wt = mount.join("wt-s");
+        git::git_run(
+            &["worktree", "add", "--detach", wt.to_str().unwrap(), "HEAD"],
+            Some(&real),
+            git::DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+
+        // 经符号链接访问同一仓库：布局与挂载点全部走 symlink 路径。
+        let link = dir.path().join("link-to-repo");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let layout = git::RepoLayout {
+            main_root: link.clone(),
+            git_common_dir: link.join(".git"),
+        };
+        let list = active_worktrees(&layout).unwrap();
+        assert_eq!(list.len(), 1, "符号链接主仓根不得漏报 wt-s: {list:?}");
+        assert_eq!(list[0].name, "wt-s");
+        assert_eq!(list[0].branch, None, "detached worktree 无分支");
+        assert!(list[0].head.is_some());
+        // 主 worktree（仓库根本身）不在挂载点下，不得混入。
+        // 上报路径仍为 git 登记的原始路径（临时目录可能经符号链接，按真实路径比对）。
+        assert_eq!(
+            std::fs::canonicalize(&list[0].path).unwrap(),
+            std::fs::canonicalize(&wt).unwrap()
+        );
+    }
 }

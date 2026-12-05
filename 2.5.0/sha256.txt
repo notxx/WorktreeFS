@@ -1,0 +1,2 @@
+acd6894e2e2db50d37c449eefe9d3549a0177bd2d12cf17a8e1da94c60eb359f  pristine dist/main.mjs (即 main.mjs.wtfs-backup)
+937a748ecb538668a675dc0ab0ac56296c6ea9ca305b2a5a95bb4509e43328f8  patched dist/main.mjs（应用 wtfs-backend.patch 后）

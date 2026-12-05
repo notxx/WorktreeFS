@@ -148,7 +148,9 @@ fn nearest_existing_device(path: &Path) -> io::Result<u64> {
 /// 6. object-format：`sha256` → `"sha256-not-supported"`；其余非 `sha1` →
 ///    `"unsupported-object-format"`；
 /// 7. 显式 `--store-root` 时校验其（最近存在祖先目录的）`device_id` 与
-///    `tower_dir` 一致，不一致 → `"cross-device-store"`；
+///    `tower_dir` 一致，不一致 → `"cross-device-store"`；stat 失败（不可搜索
+///    祖先目录等）同样保守失败：权限不足 → `"probe-permission-denied"`，
+///    其余无法确认同盘 → `"cross-device-store"`，绝不静默放行；
 /// 8. 同盘真实 FICLONE 探针：优先 `<store_root>/probe/`；`store_root` 尚不存在
 ///    时改在同设备的已存在目录（`tower_dir` / `git_common_dir`）内即建即删，
 ///    避免留下多余空目录；目标目录无写权限 → `"probe-permission-denied"`，
@@ -235,12 +237,24 @@ pub fn detect(repo: Option<&Path>, explicit_store_root: Option<&Path>) -> Detect
     }
 
     // 7. 显式 --store-root 的同盘校验（默认路径已由 resolve_store_root 保证同盘）。
+    //    stat 失败（不可搜索祖先目录等）时保守失败，绝不静默放行。
     if explicit_store_root.is_some() {
-        if let (Ok(store_dev), Ok(tower_dev)) = (
+        match (
             nearest_existing_device(&store_root),
             fs_ops::device_id(&tower_dir),
         ) {
-            if store_dev != tower_dev {
+            (Ok(store_dev), Ok(tower_dev)) => {
+                if store_dev != tower_dev {
+                    report.reason = Some("cross-device-store".into());
+                    return report;
+                }
+            }
+            (Err(err), _) | (_, Err(err)) if err.kind() == io::ErrorKind::PermissionDenied => {
+                report.reason = Some("probe-permission-denied".into());
+                return report;
+            }
+            (Err(_), _) | (_, Err(_)) => {
+                // 无法确认同盘（设备号不可得）：保守按跨盘拒绝。
                 report.reason = Some("cross-device-store".into());
                 return report;
             }
@@ -358,9 +372,15 @@ mod tests {
     }
 
     #[test]
-    fn probe_ficlone_succeeds_on_cow_fs_without_residue() {
-        let dir = cow_tempdir("ficlone-ok");
-        probe_ficlone(dir.path()).unwrap();
+    fn probe_ficlone_leaves_no_residue_on_any_fs() {
+        // CoW 文件系统（XFS/Btrfs）上成功；非 CoW 文件系统（ext4 等）上确定性
+        // 返回 CowNotSupported——两者皆合法，核心断言是不留任何残留文件。
+        let dir = cow_tempdir("ficlone-any-fs");
+        match probe_ficlone(dir.path()) {
+            Ok(()) => {}
+            Err(WtfsError::CowNotSupported(_)) => {}
+            Err(other) => panic!("意外错误: {other:?}"),
+        }
         assert!(
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "探针不得留下任何残留文件"
@@ -605,6 +625,38 @@ mod tests {
         std::fs::set_permissions(&tower, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!report.supported);
         assert_eq!(report.reason.as_deref(), Some("probe-permission-denied"));
+    }
+
+    #[test]
+    fn detect_explicit_unsearchable_ancestor_rejected() {
+        // 显式 store root 的祖先目录不可搜索（chmod 000）→ device_id 校验无法
+        // 完成，必须保守失败（probe-permission-denied），绝不静默放行。
+        let dir = cow_tempdir("detect-vault");
+        let repo = init_repo(dir.path(), "repo", true);
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let store = vault.join("inner").join("store");
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root / 权限语义异常环境下无法验证，跳过（可移植性）。
+        let canary = vault.join(".perm-canary");
+        let accessible = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&canary)
+            .is_ok();
+        let _ = std::fs::remove_file(&canary);
+        if accessible {
+            std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let report = detect(Some(&repo), Some(&store));
+        std::fs::set_permissions(&vault, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!report.supported);
+        assert_eq!(
+            report.reason.as_deref(),
+            Some("probe-permission-denied"),
+            "stat 失败必须保守失败而非静默放行"
+        );
     }
 
     #[test]

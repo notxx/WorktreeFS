@@ -14,14 +14,13 @@
 //! 4. 全树锚定 [`FIXED_EPOCH_SECS`](crate::fs_ops::FIXED_EPOCH_SECS)、固化
 //!    `manifest.bin`、写 `READY`（fdatasync）、原子 rename 就位并更新 `latest`。
 //!
-//! 增量检出的实现说明（实测勘误）：任务书原拟 `git read-tree <prev>` +
-//! `git read-tree -m -u <prev> <commit>`，但实测（git 2.47.3）从树读出的 index
-//! 条目不带 stat 数据，两树合并的 `verify_uptodate` 必然拒绝并报
-//! `Entry '<x>' not uptodate. Cannot merge.`，该形式在本场景下永远失败。改用
-//! `git read-tree <prev>` + `git read-tree --reset -u <commit>`：单向合并按
-//! **对象 id**（而非 stat）比较 prev index 与新树——未变文件保持原 inode 与
-//! 物理 extent（CoW 共享不破坏），仅变更/新增/删除的路径被覆写/检出/删除，
-//! 与原设计的增量语义完全一致且不再触发 stat 校验。
+//! 增量检出（规格 §3.3）：`git read-tree <prev>`（index := prev 树，此时条目
+//! 不带 stat 数据）→ `git update-index --refresh`（为磁盘上与 prev 逐字节一致
+//! 的 FICLONE 克隆填充 stat 缓存——这是两树合并 `verify_uptodate` 通过的前提，
+//! 跳过必然报 `Entry 'x' not uptodate`；prev 树被篡改/缺失时 refresh 非零退出，
+//! 上层回退冷启动）→ `git read-tree -m -u <prev> <commit>`（两树合并仅触碰
+//! prev..commit 增删改的路径，未变文件保持原 inode 与物理 extent，CoW 共享
+//! 不破坏）。克隆出的树先整体锚定 `FIXED_EPOCH`，refresh 记录的时间戳稳定。
 
 use std::ffi::OsStr;
 use std::fs::File;
@@ -457,11 +456,14 @@ impl TemplatePool {
             match self.build_incremental_tree(&tmp_tree, &tmp_index, &prev, commit_sha) {
                 Ok(()) => created_from = Some(prev),
                 Err(_incremental_error) => {
-                    // 任何失败（历史被 prune、检出冲突等）→ 清理半成品树，回退冷启动。
+                    // 任何失败（prev 树被篡改、检出冲突等）→ 清理半成品树，回退冷启动。
                     let _ = std::fs::remove_dir_all(&tmp_tree);
                 }
             }
         }
+        // 无论增量成败，发布前一律移除临时 index 脚手架（含回退冷启动路径，
+        // 避免 tmp.index 随模板目录一起被 rename 发布）。
+        remove_index_scaffold(&tmp_index);
         if created_from.is_none() {
             self.build_cold_tree(&mut guard, &tmp_tree, commit_sha)?;
         }
@@ -527,9 +529,38 @@ impl TemplatePool {
         prev: &str,
         commit: &str,
     ) -> Result<()> {
+        self.clone_prev_tree(tmp_tree, prev)?;
+        self.merge_incremental(tmp_tree, tmp_index, prev, commit)?;
+        remove_index_scaffold(tmp_index);
+        Ok(())
+    }
+
+    /// 把 `templates/<prev>/tree` FICLONE 克隆到 `tmp_tree` 并预锚定
+    /// [`FIXED_EPOCH_SECS`]（常规文件 `fs_ops::ficlone` + 保留权限，符号链接
+    /// 原样重建；预锚定让 `update-index --refresh` 记录稳定的历史时间戳）。
+    fn clone_prev_tree(&self, tmp_tree: &Path, prev: &str) -> Result<()> {
         let prev_tree = self.template_dir(prev).join(TREE_DIR);
         clone_tree_reflink(&prev_tree, tmp_tree)?;
+        anchor_tree_mtime(tmp_tree)
+    }
 
+    /// 热启动增量合并：`read-tree <prev>` → `update-index --refresh` →
+    /// `read-tree -m -u <prev> <commit>`（规格 §3.3 原设计）。
+    ///
+    /// 从树直接读出的 index 条目不带任何 stat 数据；跳过 refresh 直接两树合并
+    /// 时 `verify_uptodate` 必然拒绝（`Entry 'x' not uptodate. Cannot merge.`）。
+    /// `update-index --refresh` 为磁盘上与 prev 内容一致的文件填充 stat 缓存
+    /// （worktree 是 prev 树的逐字节 FICLONE 克隆，恒全部一致 → 退出码 0；
+    /// prev 树被篡改/文件缺失时非零退出 → 上层回退冷启动）。随后的两树合并
+    /// 只覆写/检出/删除 prev..commit 增删改的路径，**未变文件保持原 inode 与
+    /// 物理 extent**（CoW 共享不破坏）。
+    fn merge_incremental(
+        &self,
+        tmp_tree: &Path,
+        tmp_index: &Path,
+        prev: &str,
+        commit: &str,
+    ) -> Result<()> {
         let mut cmd = git::git_command();
         cmd.env("GIT_DIR", &self.git_common_dir)
             .env("GIT_INDEX_FILE", tmp_index)
@@ -537,22 +568,25 @@ impl TemplatePool {
             .args([OsStr::new("read-tree"), OsStr::new(prev)]);
         git_run_env(cmd)?;
 
-        // 单向合并按对象 id 比较 prev index 与新树（见模块头实测勘误）：
-        // 未变文件不动（保留 CoW 共享 extent），仅变动路径被覆写/检出/删除。
+        let mut cmd = git::git_command();
+        cmd.env("GIT_DIR", &self.git_common_dir)
+            .env("GIT_INDEX_FILE", tmp_index)
+            .env("GIT_WORK_TREE", tmp_tree)
+            .args([OsStr::new("update-index"), OsStr::new("--refresh")]);
+        git_run_env(cmd)?;
+
         let mut cmd = git::git_command();
         cmd.env("GIT_DIR", &self.git_common_dir)
             .env("GIT_INDEX_FILE", tmp_index)
             .env("GIT_WORK_TREE", tmp_tree)
             .args([
                 OsStr::new("read-tree"),
-                OsStr::new("--reset"),
+                OsStr::new("-m"),
                 OsStr::new("-u"),
+                OsStr::new(prev),
                 OsStr::new(commit),
             ]);
         git_run_env(cmd)?;
-
-        // 临时 index 只是增量检出的脚手架，发布前删除。
-        let _ = std::fs::remove_file(tmp_index);
         Ok(())
     }
 
@@ -604,6 +638,16 @@ impl TemplatePool {
 }
 
 // ==== 构建辅助 ====
+
+/// 删除增量检出的临时 index 脚手架（`tmp.index` 与 `update-index` 可能遗留的
+/// `tmp.index.lock`）：无论增量成败都必须在发布前移除，避免随模板目录一起被
+/// rename 发布。
+fn remove_index_scaffold(tmp_index: &Path) {
+    let _ = std::fs::remove_file(tmp_index);
+    let mut lock = tmp_index.to_path_buf();
+    lock.as_mut_os_string().push(".lock");
+    let _ = std::fs::remove_file(&lock);
+}
 
 /// 执行已配好 `GIT_*` 环境的 git 命令（经 [`git::run_command_with_timeout`]），
 /// 非零退出映射为 [`WtfsError::GitFailed`]。
@@ -796,13 +840,33 @@ mod tests {
 
     fn assert_no_tmp_residue(pool: &TemplatePool) {
         for entry in std::fs::read_dir(pool.templates_dir()).unwrap() {
-            let name = entry.unwrap().file_name();
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let bytes = name.as_encoded_bytes();
             assert!(
-                !name.as_encoded_bytes().starts_with(b".tmp-")
-                    && !name.as_encoded_bytes().starts_with(b".latest.tmp-"),
+                !bytes.starts_with(b".tmp-") && !bytes.starts_with(b".latest.tmp-"),
                 "模板池不得有临时残留: {name:?}"
             );
+            // 发布的模板目录内不得有 index 脚手架（含回退冷启动路径）。
+            if entry.file_type().unwrap().is_dir() {
+                assert!(
+                    !entry.path().join("tmp.index").exists(),
+                    "{name:?} 不应含 tmp.index"
+                );
+                assert!(
+                    !entry.path().join("tmp.index.lock").exists(),
+                    "{name:?} 不应含 tmp.index.lock"
+                );
+            }
         }
+    }
+
+    /// 当前测试根目录所在文件系统是否支持 CoW（FICLONE）；非 CoW 环境（ext4 等）
+    /// 下增量克隆必然失败回退，相关断言应跳过。
+    fn cow_fs_available() -> bool {
+        fs_ops::fs_type_name(&cow_test_root())
+            .map(|fs| fs_ops::COW_FS_TYPES.contains(&fs.as_str()))
+            .unwrap_or(false)
     }
 
     #[test]
@@ -1004,6 +1068,11 @@ mod tests {
 
     #[test]
     fn incremental_evolution_prev_to_next() {
+        // 增量克隆依赖 FICLONE；非 CoW 文件系统（ext4 等）会回退冷启动，
+        // created_from 断言无从成立（回退行为由 fallback 专项测试覆盖）。
+        if !cow_fs_available() {
+            return;
+        }
         let (_dir, repo, pool) = init_pool("incremental");
         let commit_a = git::resolve_commit(&repo, "HEAD").unwrap();
         let first = pool.ensure_template(&commit_a).unwrap();
@@ -1065,6 +1134,159 @@ mod tests {
         assert_eq!(second.entry_count as usize, expected.len());
         assert_eq!(read_manifest(&second.manifest_path).unwrap(), expected);
         assert_eq!(pool.read_latest().as_deref(), Some(commit_b.as_str()));
+        assert_no_tmp_residue(&pool);
+    }
+
+    #[test]
+    fn incremental_unchanged_files_keep_inodes_and_extents() {
+        // P1 回归测试：未变文件在增量合并前后必须保持同一 inode（未被重写），
+        // 且在 CoW 文件系统 + filefrag 可用时与 prev 模板共享同一物理 extent。
+        if !cow_fs_available() {
+            return;
+        }
+        let (_dir, repo, pool) = init_pool("extent");
+        let mut big = vec![0u8; 128 * 1024];
+        for (index, byte) in big.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        std::fs::write(repo.join("big.bin"), &big).unwrap();
+        std::fs::write(repo.join("keep.txt"), "unchanged\n").unwrap();
+        std::fs::write(repo.join("mod.txt"), "old\n").unwrap();
+        std::fs::write(repo.join("del.txt"), "gone\n").unwrap();
+        let commit_a = commit_all(&repo, "extent-a");
+        let first = pool.ensure_template(&commit_a).unwrap();
+        assert!(!first.reused);
+
+        std::fs::write(repo.join("mod.txt"), "new\n").unwrap();
+        std::fs::remove_file(repo.join("del.txt")).unwrap();
+        std::fs::write(repo.join("new.txt"), "added\n").unwrap();
+        let commit_b = commit_all(&repo, "extent-b");
+
+        // 直接驱动增量步骤：克隆 prev 树（预锚定）→ 记录未变文件 inode → 合并。
+        let work = cow_tempdir("extent-work");
+        let tmp_tree = work.path().join(TREE_DIR);
+        let tmp_index = work.path().join("tmp.index");
+        pool.clone_prev_tree(&tmp_tree, &commit_a).unwrap();
+        let big_ino_before = std::fs::symlink_metadata(tmp_tree.join("big.bin"))
+            .unwrap()
+            .ino();
+        let keep_ino_before = std::fs::symlink_metadata(tmp_tree.join("keep.txt"))
+            .unwrap()
+            .ino();
+        assert_eq!(
+            std::fs::symlink_metadata(tmp_tree.join("big.bin"))
+                .unwrap()
+                .mtime(),
+            FIXED_EPOCH_SECS,
+            "克隆预锚定后未变文件 mtime 应为固定历史纪元"
+        );
+        pool.merge_incremental(&tmp_tree, &tmp_index, &commit_a, &commit_b)
+            .unwrap();
+
+        // 未变文件 inode 前后完全不变（read-tree -m -u 未重写 → CoW extent 保留），
+        // 且 mtime 未被合并扰动。
+        assert_eq!(
+            std::fs::symlink_metadata(tmp_tree.join("big.bin"))
+                .unwrap()
+                .ino(),
+            big_ino_before,
+            "未变大文件不得被增量合并重写"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(tmp_tree.join("keep.txt"))
+                .unwrap()
+                .ino(),
+            keep_ino_before,
+            "未变小文件不得被增量合并重写"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(tmp_tree.join("big.bin"))
+                .unwrap()
+                .mtime(),
+            FIXED_EPOCH_SECS
+        );
+        // 增删改正确生效且内容无损。
+        assert!(!tmp_tree.join("del.txt").exists(), "删除文件应消失");
+        assert_eq!(std::fs::read(tmp_tree.join("mod.txt")).unwrap(), b"new\n");
+        assert_eq!(std::fs::read(tmp_tree.join("new.txt")).unwrap(), b"added\n");
+        assert_eq!(std::fs::read(tmp_tree.join("big.bin")).unwrap(), big);
+        // 被合并重写的文件同样锚定固定历史 mtime（镜像 build_template 的收尾）。
+        anchor_tree_mtime(&tmp_tree).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(tmp_tree.join("mod.txt"))
+                .unwrap()
+                .mtime(),
+            FIXED_EPOCH_SECS
+        );
+        // index 脚手架清理可用且生效。
+        assert!(tmp_index.exists(), "合并后应存在 tmp.index 脚手架");
+        remove_index_scaffold(&tmp_index);
+        assert!(!tmp_index.exists());
+        assert!(!work.path().join("tmp.index.lock").exists());
+
+        // XFS 上进一步验证与 prev 模板共享同一物理 extent（filefrag 缺失则跳过）。
+        let prev_block = first_physical_block(&first.tree_path.join("big.bin"));
+        let next_block = first_physical_block(&tmp_tree.join("big.bin"));
+        if let (Some(prev_block), Some(next_block)) = (prev_block, next_block) {
+            assert_eq!(
+                prev_block, next_block,
+                "未变文件应与 prev 模板共享同一物理 extent（filefrag）"
+            );
+        }
+    }
+
+    /// `filefrag -v` 输出中 extent 0 的起始物理块号；工具缺失/解析失败返回
+    /// `None`（调用方跳过物理断言，仅保留 inode 断言）。
+    fn first_physical_block(path: &Path) -> Option<u64> {
+        let output = std::process::Command::new("filefrag")
+            .arg("-v")
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        // 行形如 "   0:        0..    255:      1024..   1279: 4096:"：
+        // 第 1 列为逻辑范围，第 2 列为物理范围。
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("0:") else {
+                continue;
+            };
+            let physical = rest.split(':').nth(1)?;
+            let start = physical.split("..").next()?.trim();
+            return start.parse().ok();
+        }
+        None
+    }
+
+    #[test]
+    fn incremental_fallback_cold_removes_index_scaffold() {
+        // P2 回归测试：增量中途失败回退冷启动时，tmp.index 不得随模板目录发布。
+        let (_dir, repo, pool) = init_pool("fallback");
+        let commit_a = git::resolve_commit(&repo, "HEAD").unwrap();
+        pool.ensure_template(&commit_a).unwrap();
+
+        // 破坏 prev 模板的树（删除跟踪文件）→ update-index --refresh 非零退出
+        // → 增量必然失败 → 回退冷启动。
+        std::fs::remove_file(pool.template_dir(&commit_a).join(TREE_DIR).join("a.txt")).unwrap();
+        std::fs::write(repo.join("d.txt"), "delta\n").unwrap();
+        let commit_b = commit_all(&repo, "fallback-b");
+
+        let second = pool.ensure_template(&commit_b).unwrap();
+        assert!(!second.reused);
+        assert_eq!(
+            second.created_from, None,
+            "prev 树被破坏时应回退冷启动（created_from = None）"
+        );
+        assert!(
+            second.tree_path.join("a.txt").is_file(),
+            "冷启动应完整重建被破坏的文件"
+        );
+        assert!(second.tree_path.join("d.txt").is_file());
+        // 发布目录不得含 index 脚手架。
+        assert!(!second.template_dir.join("tmp.index").exists());
+        assert!(!second.template_dir.join("tmp.index.lock").exists());
         assert_no_tmp_residue(&pool);
     }
 

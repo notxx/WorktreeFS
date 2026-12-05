@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/wtfs", "crates/wtfs-git-shim"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# 外部依赖最小集：零 C 库 / bindgen，syscall 一律经 rustix 直调
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+rayon = "1"
+rustix = { version = "1.1.5", features = ["fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+thiserror = "2"
+
+# 开发依赖
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# M1 骨架按任务规定预先声明全部最小依赖集；clap/rayon/serde_json/anyhow 由
+# M2（CLI 与克隆器）/M3（产物预热）接入前暂未使用，故放开 cargo 的未用依赖提示。
+[workspace.lints.cargo]
+unused_dependencies = "allow"

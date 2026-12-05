@@ -14,6 +14,7 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,9 @@ pub fn git_command() -> Command {
 /// - 超时到达时 SIGKILL 子进程并返回 [`WtfsError::GitTimeout`]；此时**不等待**
 ///   排空线程退出——孙进程（shell 别名、hook、ssh/凭据助手）可能继承了管道写端，
 ///   阻塞 join 会被其挂死，故直接 detach 排空线程立即返回；
+/// - 成功路径同样**有界收集**：子进程 exit 后若排空线程迟迟收不到 EOF（孙进程
+///   持有管道写端，如 post-checkout hook 后台进程），在剩余时间预算内等待，超限
+///   即 detach 并返回 [`WtfsError::GitTimeout`]，绝不无限阻塞；
 /// - stdout/stderr 已自动置为 piped，由本函数接管。
 pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<GitOutput> {
     let display = command_display(&cmd);
@@ -98,15 +102,17 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<G
 
     let mut stdout_pipe = child.stdout.take().expect("stdout 已置为 piped");
     let mut stderr_pipe = child.stderr.take().expect("stderr 已置为 piped");
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let (stderr_tx, stderr_rx) = mpsc::channel();
     let stdout_reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
+        let _ = stdout_tx.send(buf);
     });
     let stderr_reader = thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
+        let _ = stderr_tx.send(buf);
     });
 
     let started = Instant::now();
@@ -138,13 +144,38 @@ pub fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<G
         }
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // 成功路径有界收集（P2-1 续）：总时间预算不超过 timeout。
+    let deadline = started + timeout;
+    let (stdout, stderr) = match (
+        bounded_drain(&stdout_rx, deadline),
+        bounded_drain(&stderr_rx, deadline),
+    ) {
+        (Some(stdout), Some(stderr)) => (stdout, stderr),
+        // 任一排空线程超时未 EOF：孙进程持有管道写端；receiver 随返回值 drop，
+        // 读线程被 detach（发送失败即静默退出），按超时处理。
+        _ => {
+            return Err(WtfsError::GitTimeout {
+                command: display,
+                timeout_secs: timeout.as_secs(),
+            });
+        }
+    };
     Ok(GitOutput {
         code: status.and_then(|s| s.code()),
         stdout,
         stderr,
     })
+}
+
+/// 在 `deadline` 前等待单个排空线程的结果：`Some(buf)` = 已收到 EOF 与数据，
+/// `None` = 超时未 EOF（调用方应 detach 处理）。
+fn bounded_drain(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(buf) => Some(buf),
+        Err(mpsc::RecvTimeoutError::Timeout) => None,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Some(Vec::new()),
+    }
 }
 
 /// 受控执行 `git [args]`（可选 `cwd` 与超时）：非零退出返回
@@ -249,22 +280,24 @@ pub fn main_repo_root(cwd: &Path) -> Result<RepoLayout> {
     })
 }
 
-/// `main_root` 推导（P2-2）：`--git-common-dir` 恰以 `.git` 结名结尾（常规布局，
-/// 含从 linked worktree 调用）时取其父目录；`--separate-git-dir` 布局沿 top 向上
-/// 找 `.git` 指针文件指向 common_dir 的目录；submodule 等最终兜底 `--show-toplevel`。
+/// `main_root` 推导（P2-2）：先做 `.git` 指针文件查找——分离 gitdir 恰名为
+/// `.git` 时（如 `<store>/proj/.git`）也必须走此路径，否则快捷分支会误取 gitdir
+/// 父目录；常规仓 `top/.git` 是目录不会命中指针文件，linked worktree 的指针指向
+/// `<common>/worktrees/<id>` 不等于 `common_dir`，都会自然落到 `.git` 结名分支
+/// （取父目录）；其余（submodule 等）兜底 `--show-toplevel`。
 ///
 /// 注意不能用 `git worktree list` 首条兜底：实测 git 2.47 在 `--separate-git-dir`
 /// 布局下会把 gitdir 本身报告为主 worktree 路径（而非工作树根），恰好得到错误答案。
 fn resolve_main_root(common_dir: &Path, top: &Path) -> PathBuf {
+    if let Some(root) = main_root_from_gitdir_pointer(top, common_dir) {
+        return root;
+    }
     if common_dir.file_name() == Some(OsStr::new(".git")) {
         if let Some(parent) = common_dir.parent() {
             if !parent.as_os_str().is_empty() {
                 return parent.to_path_buf();
             }
         }
-    }
-    if let Some(root) = main_root_from_gitdir_pointer(top, common_dir) {
-        return root;
     }
     top.to_path_buf()
 }
@@ -324,7 +357,10 @@ pub fn is_registered_worktree(repo: &Path, path: &Path) -> Result<bool> {
         .any(|entry| entry.path == target))
 }
 
-/// 解析 `git worktree list --porcelain`（首条恒为主 worktree）。
+/// 解析 `git worktree list --porcelain`。
+///
+/// 注意（P2-2 实测）：git 2.47 在 `--separate-git-dir` 布局下首条（主 worktree）
+/// 的路径会被误报为 gitdir 本身而非工作树根，消费方不应依赖"首条即主仓根"的语义。
 pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>> {
     let raw = git_output_bytes(
         &["worktree", "list", "--porcelain"],
@@ -495,6 +531,29 @@ mod tests {
     }
 
     #[test]
+    fn success_path_with_grandchild_pipe_holder_is_bounded() {
+        let (_dir, repo) = init_temp_repo();
+        // git 本身秒退（exit 0），但 shell 别名后台派生的孙进程 `sleep 2` 持有
+        // stdout/stderr 管道写端：成功路径的有界收集不得阻塞 2s（P2-1）。
+        let started = Instant::now();
+        let err = git_run(
+            &["-c", "alias.wtfs-bg=!sh -c 'sleep 2 &'", "wtfs-bg"],
+            Some(&repo),
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(err, WtfsError::GitTimeout { .. }),
+            "排空超限应按 GitTimeout 处理，实际: {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "成功路径收集应在 400ms 内返回，实际 {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn non_repo_reports_not_a_repository() {
         let dir = tempfile::tempdir().unwrap();
         let err = main_repo_root(dir.path()).unwrap_err();
@@ -570,6 +629,49 @@ mod tests {
                 "gitdir={gitdir_name}"
             );
         }
+    }
+
+    #[test]
+    fn main_repo_root_with_separate_gitdir_named_dot_git() {
+        let dir = tempfile::tempdir().unwrap();
+        // 分离 gitdir 本身恰名为 `.git` 且不在 repo 下：若先走 `.git` 结名快捷
+        // 分支会误取 store/proj 作主仓根；指针文件查找必须优先（P2-2）。
+        let repo = dir.path().join("work/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let sep = dir.path().join("store/proj/.git");
+        std::fs::create_dir_all(sep.parent().unwrap()).unwrap();
+        git_run(
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                sep.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+            None,
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        git_run(
+            &[
+                "-c",
+                "user.email=wtfs-test@example.invalid",
+                "-c",
+                "user.name=wtfs-test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            Some(&repo),
+            DEFAULT_GIT_TIMEOUT,
+        )
+        .unwrap();
+        let layout = main_repo_root(&repo).unwrap();
+        assert_eq!(layout.main_root, repo);
+        assert_eq!(layout.git_common_dir, crate::fs_ops::normalize_path(&sep));
     }
 
     #[test]

@@ -30,7 +30,7 @@ const TMPFS_MAGIC: u64 = 0x01021994;
 const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c7630;
 const NFS_SUPER_MAGIC: u64 = 0x6969;
 const FUSE_SUPER_MAGIC: u64 = 0x65735546;
-const SQUASHFS_MAGIC: u64 = 0x53465448;
+const SQUASHFS_MAGIC: u64 = 0x73717368;
 const ZFS_SUPER_MAGIC: u64 = 0x2fc12fc1;
 
 /// 支持 reflink/FICLONE 的文件系统类型名集合。
@@ -489,12 +489,14 @@ mod tests {
     }
 
     #[test]
-    fn fs_type_name_returns_some_for_existing_paths() {
-        // 不对宿主分区类型做硬编码假设（ext4 宿主机上工作区同样合法，P2-4）。
+    fn fs_type_name_returns_sane_name_when_recognized() {
+        // 不假设宿主分区类型：识别成功时必须是非空小写名称；未识别（None）
+        // 对未知文件系统同样合法（P2-4 / Nit）。
         for path in [Path::new("."), Path::new("/tmp")] {
-            let name = fs_type_name(path).expect("已存在路径应能识别文件系统类型");
-            assert!(!name.is_empty(), "{path:?}: {name:?}");
-            assert_eq!(name, name.to_lowercase());
+            if let Some(name) = fs_type_name(path) {
+                assert!(!name.is_empty(), "{path:?}: {name:?}");
+                assert_eq!(name, name.to_lowercase());
+            }
         }
     }
 

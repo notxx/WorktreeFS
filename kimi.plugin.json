@@ -1,0 +1,41 @@
+{
+  "name": "wtfs",
+  "version": "0.1.0",
+  "description": "WorktreeFS (wtfs) integration for Kimi Code: CoW worktree awareness, automatic template warmup & GC hooks, slash commands, and versioned dist/main.mjs patches.",
+  "keywords": [
+    "wtfs",
+    "worktree",
+    "tower",
+    "cow",
+    "reflink",
+    "git"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "skills": "./skills/",
+  "commands": "./commands/",
+  "systemPrompt": "WorktreeFS (wtfs) may accelerate Git worktrees under .tower/worktrees/ using copy-on-write (Linux FICLONE / Windows WinFSP) and pre-warmed build caches (target/, node_modules/, .venv/). Inside a Tower worktree, avoid running destructive cache wipes like `cargo clean` or `rm -rf node_modules` unless genuinely required; for worktree/CoW diagnostics, template warmup, GC, or Kimi Code patch checks, load `/skill:wtfs:wtfs` or use `/wtfs:*` commands.",
+  "hooks": [
+    {
+      "event": "UserPromptSubmit",
+      "command": "node ./hooks/check-patch.mjs",
+      "timeout": 5
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "^TowerMerge$",
+      "command": "node ./hooks/post-tower-merge.mjs",
+      "timeout": 30
+    },
+    {
+      "event": "PostToolUse",
+      "matcher": "^TowerTeardown$",
+      "command": "node ./hooks/post-tower-teardown.mjs",
+      "timeout": 20
+    }
+  ],
+  "interface": {
+    "displayName": "WorktreeFS (wtfs)",
+    "shortDescription": "CoW worktree awareness, auto template warmup/GC hooks, and versioned Kimi Code patches",
+    "longDescription": "Integrates WorktreeFS (wtfs) with Kimi Code across Linux and Windows: detects Kimi Code upgrades that overwrite the dist/main.mjs patch, refreshes CoW templates after TowerMerge, runs wtfs gc after TowerTeardown, and provides /wtfs:* commands plus versioned patches."
+  }
+}

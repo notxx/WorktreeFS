@@ -1,38 +1,69 @@
-# Kimi Code 补丁（跨平台独立分支）
+# WorktreeFS × Kimi Code 集成（插件 + 版本化补丁）
 
-本孤儿分支统一维护 `@moonshot-ai/kimi-code` 各版本 `dist/main.mjs` 的 WorktreeFS 后端补丁，供 Windows（`master` 分支）与 Linux（`linux` 分支）两端 `wtfs` 客户端**字节级共用**。
+本孤儿分支 `kimi-code` 统一承载 **WorktreeFS (`wtfs`) 与 Kimi Code 的跨平台集成产物**，同时服务 Windows（`master` 分支）与 Linux（`linux` 分支）两端：
 
-`@moonshot-ai/kimi-code` 发布的是跨平台统一的 npm 包，同一版本号在 Windows 与 Linux 上的 pristine `dist/main.mjs` 字节和 SHA-256 完全一致。补丁只改构建产物，不改源码；升级 Kimi Code 后需按新版本生成新的版本目录。
+1. **Kimi Code 轻量插件**（根目录 `kimi.plugin.json`）：零常驻 MCP 进程，提供补丁升级失效自动检测、`TowerMerge` 后自动模板预热、`TowerTeardown` 后自动 `wtfs gc`、`/wtfs:*` 快捷斜杠命令以及按需加载的 `wtfs` Skill。
+2. **版本化 `dist/main.mjs` 补丁**（`patches/<version>/`）：驱动 Kimi Code 底层 Tower `worktreeAdd` / `worktreeRemove` / `isRegisteredWorktree` 透明接入 `wtfs`；Windows 与 Linux 共用完全相同的补丁与 SHA-256。
 
-## 目录约定
+## 目录结构
 
 ```text
 .
+├── kimi.plugin.json               # Kimi Code 插件清单（根目录直连 /plugins install）
 ├── README.md
-├── 2.5.0/
-│   ├── wtfs-backend.patch   # 相对 pristine dist/main.mjs 的统一 diff
-│   └── sha256.txt           # 打补丁前后 main.mjs 的 sha256
-├── 2.8.1/
-│   ├── wtfs-backend.patch
-│   └── sha256.txt
-└── 2.9.0/
-    ├── wtfs-backend.patch
-    └── sha256.txt
+├── hooks/
+│   ├── check-patch.mjs            # UserPromptSubmit（每会话一次）检测补丁是否被升级覆盖
+│   ├── post-tower-merge.mjs       # TowerMerge 后自动 wtfs template update --base HEAD
+│   └── post-tower-teardown.mjs    # TowerTeardown 后自动 wtfs gc
+├── commands/
+│   ├── status.md                  # /wtfs:status
+│   ├── gc.md                      # /wtfs:gc
+│   ├── warmup.md                  # /wtfs:warmup
+│   └── check-patch.md             # /wtfs:check-patch
+├── skills/
+│   └── wtfs/SKILL.md              # 按需加载：CoW 缓存意识、排障与补丁操作指引
+└── patches/
+    ├── 2.5.0/
+    │   ├── wtfs-backend.patch
+    │   └── sha256.txt
+    ├── 2.8.1/
+    │   ├── wtfs-backend.patch
+    │   └── sha256.txt
+    └── 2.9.0/
+        ├── wtfs-backend.patch
+        └── sha256.txt
 ```
 
-确认本机 Kimi Code 版本号：
+---
 
-```bash
-kimi --version
-# 或
-node -p "require('<包目录>/package.json').version"
+## 一、安装插件
+
+在 Kimi Code TUI 中直接从本分支安装（或从本地检出目录安装）：
+
+```text
+# 从 GitHub 分支直接安装
+/plugins install https://github.com/<owner>/WorktreeFS/tree/kimi-code
+
+# 或从本地目录安装
+/plugins install /path/to/WorktreeFS-kimi-code-branch
+
+# 安装后生效
+/reload
 ```
 
-默认安装路径（mise）：
-- Linux：`~/.local/share/mise/installs/npm-moonshot-ai-kimi-code/latest/node_modules/@moonshot-ai/kimi-code`
-- Windows：`%LOCALAPPDATA%\mise\installs\npm-moonshot-ai-kimi-code\latest\node_modules\@moonshot-ai\kimi-code`
+安装后即可使用：
+- `/wtfs:status` — 查看当前仓库 CoW 探测结果、模板缓存与活跃 `wt-*` worktree
+- `/wtfs:warmup [ref]` — 预热或刷新指定基线（默认 `HEAD`）的 CoW 模板
+- `/wtfs:gc [--dry-run]` — 清理 dead `wt-*` 目录与过期模板
+- `/wtfs:check-patch` — 检查本机 Kimi Code 版本与 `dist/main.mjs` 补丁状态
 
-## 版本索引
+---
+
+## 二、版本化补丁（`patches/<version>/`）
+
+插件本身负责感知、运维与自动化钩子，底层 `TowerSpawn` worktree 创建加速仍依赖对对应版本 `dist/main.mjs` 应用补丁。
+
+### 版本索引
 
 | Kimi Code 版本 | pristine `dist/main.mjs` SHA-256 | patched `dist/main.mjs` SHA-256 | 说明 |
 |---|---|---|---|
@@ -40,42 +71,41 @@ node -p "require('<包目录>/package.json').version"
 | `2.8.1` | `8239be59316fde21d7fb24d9bfffab934033d0c6f21c0a5d9e3be3fa774a3ec4` | `6a7b7456eba8cd9dd6ec9cab9710fdebcb3bdaae7d9e4e053ef3b423c7c0a5d9` | 跨 Windows/Linux；`HostFileSystem.realpath`（1562 行）+ `protocol/git.ts`（264467 行） |
 | `2.5.0` | `acd6894e2e2db50d37c449eefe9d3549a177bd2d12cf17a8e1da94c60eb359f` | `937a748ecb538668a675dc0ab0ac56296c6ea9ca305b2a5a95bb4509e43328f8` | 早期版本：`protocol/git.ts` wtfs 后端与 `isRegisteredWorktree` 回退 |
 
-## 补丁行为概览
+### 应用补丁
 
-- `KIMI_WORKTREE_BACKEND=auto|wtfs|git`（默认 `auto`）：调用 `WTFS_BIN ?? "wtfs"` 执行 `wtfs detect --repo <cwd> --json`，仅当 `supported === true` 时走 `wtfs`，不支持（如 Linux ext4/tmpfs 或 Windows 未装 WinFSP）时无感回退原生 `git worktree`。
-- `worktreeAdd` / `worktreeAddNewBranch` / `worktreeRemove` / `isRegisteredWorktree`：对应转发到 `wtfs worktree-add` / `worktree-remove` / `worktree-status`；`worktree-add` 失败时先用 `wtfsLeftovers` 校验零残留才允许回退原生 `git`。
-- `HostFileSystem.realpath`（2.8.1+）：捕获 Windows WinFSP 挂载下 libuv 异步 `realpath` 抛出的 `UNKNOWN` 错误并回退 `realpathSync`（Linux 上无副作用）。
-- `windowsHide: true`：避免 Windows 下拉起 `wtfs` 时弹出控制台窗口（Linux 上忽略）。
-
-## 应用补丁
-
-先确认版本号与目标 `dist/main.mjs` 的 SHA-256 与对应 `<version>/sha256.txt` 第一行（pristine）完全一致；不一致说明已被改过或版本不匹配，禁止直接套用。
+默认包路径（mise）：
+- Linux：`~/.local/share/mise/installs/npm-moonshot-ai-kimi-code/latest/node_modules/@moonshot-ai/kimi-code`
+- Windows：`%LOCALAPPDATA%\mise\installs\npm-moonshot-ai-kimi-code\latest\node_modules\@moonshot-ai\kimi-code`
 
 ```bash
 VER="2.9.0"
-# Linux（Windows Git Bash 下改为 /c/Users/<user>/AppData/Local/mise/...）
 PKG="$HOME/.local/share/mise/installs/npm-moonshot-ai-kimi-code/latest/node_modules/@moonshot-ai/kimi-code"
 
 # 1. 核对 pristine 哈希并备份
 sha256sum "$PKG/dist/main.mjs"
-cp "$PKG/dist/main.mjs" "$PKG/dist/main.mjs.wtfs-backup"
+cp --preserve=mode,timestamps "$PKG/dist/main.mjs" "$PKG/dist/main.mjs.wtfs-backup"
 
-# 2. 应用补丁（二选一；均禁止模糊匹配）
-patch --fuzz=0 -p1 -d "$PKG" --batch < "$VER/wtfs-backend.patch"
-# 或
-(cd "$PKG" && git -c core.autocrlf=false apply -p1 "/path/to/repo/$VER/wtfs-backend.patch")
+# 2. 对独立副本打补丁再原子替换（断开硬链接、避免影响运行中进程）
+STAGE=$(mktemp -d "$PKG/dist/.wtfs-stage-XXXXXX")
+mkdir -p "$STAGE/dist"
+cp "$PKG/dist/main.mjs" "$STAGE/dist/main.mjs"
+patch --fuzz=0 -p1 -d "$STAGE" --batch < "patches/$VER/wtfs-backend.patch"
+chmod --reference="$PKG/dist/main.mjs" "$STAGE/dist/main.mjs"
+mv -f "$STAGE/dist/main.mjs" "$PKG/dist/main.mjs"
+rm -rf "$STAGE"
 
-# 3. 核对 patched 哈希（须与 <version>/sha256.txt 第二行一致）
+# 3. 核对 patched 哈希（须与 patches/<ver>/sha256.txt 第二行一致）
 sha256sum "$PKG/dist/main.mjs"
+node --check "$PKG/dist/main.mjs"
 ```
 
-## 恢复 pristine
+### 恢复 pristine
 
 ```bash
 cp "$PKG/dist/main.mjs.wtfs-backup" "$PKG/dist/main.mjs"
 ```
 
-## 升级 Kimi Code 注意事项
+### 升级 Kimi Code 注意事项
 
-1. 升级会覆盖 `dist/main.mjs`，升级前先还原 pristine 备份。
-2. 禁止跨版本套用补丁；升级后针对新版本的 pristine `dist/main.mjs` 生成新的 `<新版本>/wtfs-backend.patch` 与 `sha256.txt` 并提交到本分支。
+- 升级会覆盖 `dist/main.mjs`，插件的 `UserPromptSubmit` hook 会在新会话首轮自动检测并提醒。
+- 禁止跨版本套用补丁；升级后针对新版本 pristine `dist/main.mjs` 生成 `patches/<新版本>/wtfs-backend.patch` 与 `sha256.txt` 并提交至本分支。

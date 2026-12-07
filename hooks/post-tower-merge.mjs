@@ -15,6 +15,9 @@ function readStdin() {
 }
 
 async function main() {
+  if (process.platform === "win32") {
+    return;
+  }
   if ((process.env.KIMI_WORKTREE_BACKEND || "auto") === "git") {
     return;
   }

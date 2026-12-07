@@ -13,7 +13,7 @@
 ├── README.md
 ├── hooks/
 │   ├── check-patch.mjs            # UserPromptSubmit（每会话一次）检测补丁是否被升级覆盖
-│   ├── post-tower-merge.mjs       # TowerMerge 后自动 wtfs template update --base HEAD
+│   ├── post-tower-merge.mjs       # TowerMerge 后自动 wtfs template update --base HEAD（仅非 Windows；Windows CAS 无需模板）
 │   └── post-tower-teardown.mjs    # TowerTeardown 后自动 wtfs gc
 ├── commands/
 │   ├── status.md                  # /wtfs:status

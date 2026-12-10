@@ -29,7 +29,10 @@
     ├── 2.8.1/
     │   ├── wtfs-backend.patch
     │   └── sha256.txt
-    └── 2.9.0/
+    ├── 2.9.0/
+    │   ├── wtfs-backend.patch
+    │   └── sha256.txt
+    └── 2.9.1/
         ├── wtfs-backend.patch
         └── sha256.txt
 ```
@@ -67,6 +70,7 @@
 
 | Kimi Code 版本 | pristine `dist/main.mjs` SHA-256 | patched `dist/main.mjs` SHA-256 | 说明 |
 |---|---|---|---|
+| `2.9.1` | `0161c51fdc97182ef956798ba042a264a0db16f9b4ef0d1803b2533a0a8ac8a7` | `6567ffb6e9e74ac3b9ff72abd8d2c3d1efdaad1a33d323a5e9f093ed99df9931` | 跨 Windows/Linux；`HostFileSystem.realpath`（1544 行）+ `protocol/git.ts`（270993 行） |
 | `2.9.0` | `eaafdaec8630b4fdaf7e7c4ca65a36f9a2957680c3b3ab9c106790e6f4ed84e8` | `e22ad996a51f5ab27e57385dd2ddf65c5b00da46afa42cb60ecee3baad291b95` | 跨 Windows/Linux；`HostFileSystem.realpath`（1544 行）+ `protocol/git.ts`（270981 行） |
 | `2.8.1` | `8239be59316fde21d7fb24d9bfffab934033d0c6f21c0a5d9e3be3fa774a3ec4` | `6a7b7456eba8cd9dd6ec9cab9710fdebcb3bdaae7d9e4e053ef3b423c7c0a5d9` | 跨 Windows/Linux；`HostFileSystem.realpath`（1562 行）+ `protocol/git.ts`（264467 行） |
 | `2.5.0` | `acd6894e2e2db50d37c449eefe9d3549a177bd2d12cf17a8e1da94c60eb359f` | `937a748ecb538668a675dc0ab0ac56296c6ea9ca305b2a5a95bb4509e43328f8` | 早期版本：`protocol/git.ts` wtfs 后端与 `isRegisteredWorktree` 回退 |
@@ -78,7 +82,7 @@
 - Windows：`%LOCALAPPDATA%\mise\installs\npm-moonshot-ai-kimi-code\latest\node_modules\@moonshot-ai\kimi-code`
 
 ```bash
-VER="2.9.0"
+VER="2.9.1"
 PKG="$HOME/.local/share/mise/installs/npm-moonshot-ai-kimi-code/latest/node_modules/@moonshot-ai/kimi-code"
 
 # 1. 核对 pristine 哈希并备份

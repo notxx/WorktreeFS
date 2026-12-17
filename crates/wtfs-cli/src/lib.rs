@@ -372,6 +372,9 @@ fn cmd_worktree_add(
             &PipeRequest::RemoveCas { name: name.to_string() },
             Duration::from_secs(5),
         );
+        // add 末段可能已把 git 账本指向挂载视图：先改回真实目录，后续的
+        // `worktree remove` 才能按真实路径匹配到工作树。
+        let _ = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &real);
         let mut removed = false;
         for _ in 0..5 {
             if git_run(
@@ -450,6 +453,14 @@ fn cmd_worktree_add(
         bail!("worktree status not clean: {status}");
     }
 
+    // CAS 视图已在挂载点服务：把 git 账本指过去。真实目录只含按需
+    // hydrate 的文件，`git worktree list` 若仍报真实路径，构建 / IDE /
+    // 脚本在里面找文件必然缺（`include_bytes!` 报缺资源即此）。
+    if let Err(e) = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &virtual_path) {
+        rollback();
+        return Err(anyhow::anyhow!("point worktree gitdir at the mount view: {e}"));
+    }
+
     if as_json {
         println!(
             "{}",
@@ -491,6 +502,14 @@ fn cmd_worktree_remove(cfg: &DaemonConfig, name: &str, as_json: bool) -> anyhow:
     }
     if let Some(warning) = &cas_warning {
         eprintln!("wtfs: warning: {warning}");
+    }
+
+    // 账本可能指向挂载视图（挂载期写入）；`git worktree remove` 只认账本
+    // 里记录的路径，先改回真实目录才能按真实路径删除。
+    if real.join(".git").is_file() {
+        if let Err(e) = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &real) {
+            eprintln!("wtfs: warning: restore worktree gitdir: {e}");
+        }
     }
 
     remove_git_worktree_dir(&cfg.repo_root, &real);

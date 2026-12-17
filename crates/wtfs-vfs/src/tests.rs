@@ -721,6 +721,22 @@ fn ready_zero_write_recreate_of_empty_lower_file_stays_visible() {
     assert!(!fx.upper_dir.join("empty.txt").exists());
 }
 
+/// ready 态 `git checkout` 写回更短的内容：create 得到的新文件 EOF = 0，
+/// 旧内容尾部不得残留（现场：CAS 工作副本里 rebase 重写过的文件变成"旧内容
+/// + 新尾部"，git 报 "local changes would be overwritten by merge"）。
+#[test]
+fn ready_checkout_shorter_content_replaces_file_exactly() {
+    let fx = fixture();
+    let overlay = fx.registry.get("wt-1").unwrap();
+    fx.registry.mark_ready("wt-1").unwrap();
+
+    checkout_rewrite(&fx, "b.txt", Some(b"x\n"));
+
+    assert_eq!(overlay.read("b.txt").unwrap().as_deref(), Some(&b"x\n"[..]));
+    let st = overlay.stat("b.txt").unwrap().unwrap();
+    assert_eq!(st.size, 2, "新内容之后不得残留模板旧内容");
+}
+
 /// B100100 混合检出序列：空文件 + 嵌套空文件 + 非空文件按 checkout 顺序
 /// 全部走 unlink→create→写/close；模板一致内容零 upper/零 fsync，mark_ready
 /// 后枚举完整、内容正确（git status 干净的 FS 侧前提）。

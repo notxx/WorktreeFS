@@ -338,14 +338,21 @@ impl VfsRegistry {
 
 /// Windows 长路径前缀：CAS upper 直接落在真实 worktree 下，dashboard
 /// 这类深层 `specs/...` 路径会超过 MAX_PATH；`std::fs` 用 `\\?\` 才能
-/// 访问。已有前缀/UNC 路径保持不变。
+/// 访问。已有前缀保持不变。
+///
+/// verbatim 前缀不接受 `/` 作分隔符（Win32 报 ERROR_INVALID_PARAMETER），
+/// 而调用方可能给混合分隔符（CLI 的 `--store-root` 用正斜杠、`Path::join`
+/// 补反斜杠）：不统一成 `\` 会让后续 `read_dir` 等静默失败，upper 侧整个
+/// 不可见。
 fn long_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
+    let s = path.to_string_lossy().replace('/', "\\");
     if s.starts_with(r"\\?\") {
-        path.to_path_buf()
-    } else {
-        PathBuf::from(format!(r"\\?\{s}"))
+        return PathBuf::from(s);
     }
+    if let Some(unc) = s.strip_prefix(r"\\") {
+        return PathBuf::from(format!(r"\\?\UNC\{unc}"));
+    }
+    PathBuf::from(format!(r"\\?\{s}"))
 }
 
 /// M18 显式流程的挂载侧入口：把一个已 `git worktree add --no-checkout` +
@@ -453,6 +460,23 @@ mod tests {
     use super::*;
     use wtfs_core::WorktreeState;
     use wtfs_core::{DedupeState, OverlayStore};
+
+    #[test]
+    fn long_path_normalizes_mixed_separators_for_verbatim_prefix() {
+        // CLI 的 `--store-root` 用正斜杠、`Path::join` 补反斜杠，真实路径
+        // 可能是 `C:/repo\store\cas-wt\wt-1`。verbatim 前缀不接受 `/`，
+        // 不统一会让 upper 的 read_dir 静默失败、整个视图只剩 manifest。
+        assert_eq!(
+            long_path(Path::new(r"C:/repo\store\cas-wt\wt-1")),
+            PathBuf::from(r"\\?\C:\repo\store\cas-wt\wt-1"),
+            "混合分隔符必须先统一成 \\"
+        );
+        assert_eq!(
+            long_path(Path::new(r"\\server\share\wt")),
+            PathBuf::from(r"\\?\UNC\server\share\wt"),
+            "UNC 走 UNC 形式，不是 \\?\\\\server..."
+        );
+    }
 
     fn registry(dir: &std::path::Path) -> Arc<VfsRegistry> {
         let cfg = VfsConfig::new(dir.join("repo"), dir.join("store"));

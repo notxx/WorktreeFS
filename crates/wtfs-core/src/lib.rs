@@ -47,6 +47,7 @@ pub mod process;
 pub mod profiling;
 pub mod template_store;
 pub mod tower_state;
+pub mod worktree_gitdir;
 
 pub use db::Db;
 pub use dedupe::{DedupeState, decide_for_path, hash_bytes, hash_file, hash_reader};

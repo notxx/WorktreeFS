@@ -139,6 +139,19 @@ fn recover_cas_views(
         if !real.join(".git").is_file() {
             continue;
         }
+        // 上次异常退出可能把账本留在挂载视图上；此刻挂载尚未恢复，虚拟
+        // 路径不可用会让 git 把 worktree 判成丢失（可被 prune 清掉元数据）。
+        // 先改回真实目录（幂等）。
+        if wtfs_core::worktree_gitdir::recorded_worktree_path(&real)
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(real.as_path())
+            && let Err(e) = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &real)
+        {
+            tracing::warn!(worktree = %name, error = %e, "restore worktree gitdir before recovery failed");
+            continue;
+        }
         let head = match git_stdout(&real, &["rev-parse", "HEAD"]) {
             Ok(head) => head.trim().to_string(),
             Err(e) => {
@@ -162,6 +175,50 @@ fn recover_cas_views(
                 tracing::info!(worktree = %name, head = %head, "recovered CAS view");
             }
             Err(e) => tracing::warn!(worktree = %name, error = %e, "CAS recovery failed"),
+        }
+    }
+}
+
+/// 把已注册 CAS 视图的 git 账本指向挂载点（挂载服务后调用）。
+///
+/// 真实 `cas-wt/<name>` 是稀疏目录：只有按需 hydrate 的文件落盘。账本若
+/// 仍报真实路径，`git worktree list` 与构建工具会在稀疏目录里找文件。
+fn point_cas_gitdirs_at_view(registry: &VfsRegistry, store_root: &Path, mount_point: &Path) {
+    for name in registry.names() {
+        if !registry
+            .get_backend(&name)
+            .is_some_and(|backend| backend.as_cas().is_some())
+        {
+            continue;
+        }
+        let real = store_root.join("cas-wt").join(&name);
+        let view = mount_point.join(&name);
+        if let Err(e) = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &view) {
+            tracing::warn!(
+                worktree = %name,
+                error = %e,
+                "point worktree gitdir at the mount view failed"
+            );
+        }
+    }
+}
+
+/// 把已注册 CAS 视图的 git 账本改回真实落盘目录（卸载前调用）。
+fn point_cas_gitdirs_at_real(registry: &VfsRegistry, store_root: &Path) {
+    for name in registry.names() {
+        if !registry
+            .get_backend(&name)
+            .is_some_and(|backend| backend.as_cas().is_some())
+        {
+            continue;
+        }
+        let real = store_root.join("cas-wt").join(&name);
+        if let Err(e) = wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &real) {
+            tracing::warn!(
+                worktree = %name,
+                error = %e,
+                "restore worktree gitdir to the real dir failed"
+            );
         }
     }
 }
@@ -240,6 +297,11 @@ impl Daemon {
         } else {
             None
         };
+        // 挂载已在服务：把已注册 CAS 视图的 git 账本指向挂载点，让
+        // `git worktree list` 与一切从 git 派生路径的工具落在视图里。
+        if volume.is_some() {
+            point_cas_gitdirs_at_view(&registry, &cfg.store_root, &cfg.mount_point);
+        }
 
         let watcher = Arc::new(IndexWatcher::new(common_git_dir.clone(), registry.clone()));
         let (watcher_stop, watcher_join) = watcher.spawn(cfg.poll_interval);
@@ -337,6 +399,9 @@ impl Daemon {
         if let Some(join) = self.watcher_join.lock().take() {
             let _ = join.join();
         }
+        // 挂载即将消失：账本必须改回真实目录，否则 git 会把 worktree 判成
+        // 丢失（虚拟路径不存在 → prunable，可被 prune 清掉元数据）。
+        point_cas_gitdirs_at_real(&self.registry, &self.cfg.store_root);
         if let Some(volume) = self.volume.lock().take() {
             volume.unmount();
         }
@@ -468,6 +533,15 @@ impl Daemon {
             }
             PipeRequest::RemoveCas { name } => {
                 self.registry.unregister(name);
+                // 账本可能指向挂载视图（挂载期写入）；注销后视图不再服务，
+                // 改回真实目录，避免后续 `git worktree remove` 找不到工作树。
+                let real = self.cfg.store_root.join("cas-wt").join(name);
+                if real.join(".git").is_file()
+                    && let Err(e) =
+                        wtfs_core::worktree_gitdir::set_recorded_worktree_path(&real, &real)
+                {
+                    tracing::warn!(worktree = %name, error = %e, "restore worktree gitdir failed");
+                }
                 pipe::ok_value(serde_json::json!({}))
             }
             PipeRequest::Gc { dry_run, max_age_days } => self.handle_gc(*dry_run, *max_age_days),

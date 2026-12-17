@@ -40,8 +40,44 @@ diff/commit 只 hydrate 需要的文件、首次读有 hydration 延迟。
   服务）→ **此后才** `clear_skip_worktree` 批量清位（48ms/4,874）。顺序
   颠倒（清位后未挂载）status 必报全量删除——E2E 锚点用例锁死该边界。
 
+## git 账本：视图路径与真实落盘目录
+
+`cas-wt/<name>` 是**稀疏**目录：只有按需 hydrate 或被写过的文件落盘，
+其余文件只存在于 manifest。任何直接在这个目录里构建 / 查找文件的工具都会
+遇到"文件不存在"——典型症状是 `include_bytes!` 报缺资源，而挂载视图里
+一切正常。
+
+因此 `wtfs worktree-add` 在视图注册并开始服务之后，会把 git 账本
+（`<common>/.git/worktrees/<name>/gitdir`）改指挂载视图
+`<repo>/.tower/worktrees/<name>/.git`：
+
+* `git worktree list`、编辑器与构建脚本从 git 派生路径时拿到视图；
+* 视图按需 hydrate，读到什么就有什么；
+* 真实目录里的 `.git` gitfile 不动，在真实目录里跑普通 git 命令仍可用。
+
+反过来，卸载、注销与删除之前必须改回真实目录，否则挂载消失后 git 会把
+工作树判成 `prunable`，后续 `git worktree prune` 可能清掉元数据。对应
+位置：
+
+* CLI `worktree-add` 末段（挂载服务后改指视图）、`worktree-remove`（删除前改回）、
+  add 失败回滚；
+* daemon `shutdown`（卸载前改回）、`RemoveCas`（注销时改回）、
+  `recover_cas_views`（启动时先改回真实目录，挂载就绪后再统一改指视图）。
+
+API 在 `wtfs_core::worktree_gitdir`：`recorded_worktree_path` /
+`set_recorded_worktree_path`。
+
+> 注意：`std::fs::canonicalize` 对挂载内路径返回 `ERROR 1005`（此卷不包含
+> 可识别的文件系统）。工具若靠 realpath 定位，会退回真实目录；这也是把
+> 账本指向视图、而不是只依赖路径推断的原因。
+
 ## 读写路径
 
+* **upper 路径前缀**：`CasViewConfig.upper_root` 经 `long_path()` 加
+  `\\?\` 前缀以突破 MAX_PATH。verbatim 路径**不接受 `/` 作分隔符**，
+  构造前统一替换成 `\`——CLI 的 `--store-root` 可能给正斜杠，
+  `Path::join` 只补反斜杠，混合分隔符会让 upper 的 `read_dir` 静默失败，
+  视图只剩 manifest（`git worktree list` 还会把视图判成 `prunable`）。
 * **stat/枚举零 hydrate**：manifest 命中 → 固定 stat（与 index 种子逐位对
   齐：dev=卷序列号、ino=blake3 路径 id（git 按 32 位截断比对，B1 同款）、
   size/mode=manifest、mtime=ctime=固定纪元）；upper 命中 → 真实 mtime。

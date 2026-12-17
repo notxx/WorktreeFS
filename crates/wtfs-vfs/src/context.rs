@@ -1157,6 +1157,13 @@ impl WtfsContext {
                 // 物化空文件（NT 语义），否则 git checkout 的零字节 blob
                 // （O_CREAT|O_EXCL 写 0 字节）在视图里不存在。
                 fctx.created_new.store(true, Ordering::SeqCst);
+                // NT 语义：create 得到的新文件 EOF = 0。whiteout 撤销会把
+                // 路径回落 lower/manifest（旧内容），首次写若不截断就会叠在
+                // 旧内容上——旧尾部留在新内容之后，git 检出更短的内容后
+                // 文件对 index 变脏（rebase 报 "local changes would be
+                // overwritten"；会话里 proto/lib.rs、noise.rs、Cargo.toml
+                // 的"旧内容 + 新尾部"即此）。
+                fctx.truncate_open.store(true, Ordering::SeqCst);
                 self.notify_change(&name, &rel, FILE_ACTION_ADDED);
                 return Ok(fctx);
             }

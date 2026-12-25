@@ -15,6 +15,7 @@
 //! - [`warmup`]：未跟踪构建产物 CoW 预热（M3，规格 §3.4 第 5 步）。
 //! - [`gc`]：dead 目录与过期模板清理（M2，规格 §3.5）。
 //! - [`worktree`]：worktree-add/remove/status 流水线（M2，规格 §3.4/§3.5）。
+//! - [`sandbox`]：主力档沙箱（Linux Namespace + `pivot_root` + `.git` Quarantine，规格 `20261225-sandbox-tier2-plan.md`）。
 //! - [`cli`]：CLI 子命令入口（M2，规格 §3.5 参数契约）。
 
 pub mod cli;
@@ -25,6 +26,7 @@ pub mod fs_ops;
 pub mod gc;
 pub mod git;
 pub mod probe;
+pub mod sandbox;
 pub mod template;
 pub mod types;
 pub mod warmup;

@@ -29,6 +29,9 @@ use crate::fs_ops;
 use crate::gc::{GcContext, run_gc};
 use crate::git;
 use crate::probe;
+use crate::sandbox::{
+    self, NetworkMode, PromotePolicy, SandboxExecOptions, SandboxTryOptions,
+};
 use crate::template::TemplatePool;
 use crate::types::{DEFAULT_TEMPLATE_MAX_AGE_DAYS, TemplateInfo};
 use crate::worktree::{self, WorktreeAddOptions};
@@ -136,6 +139,90 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// 只读探测当前宿主环境的主力档沙箱能力（User/Mount/PID/Net NS + pivot_root；退出码恒 0）。
+    SandboxDetect,
+    /// 在已注册的 CoW worktree 中以主力档沙箱执行命令（同路径覆盖挂载 + .git Quarantine）。
+    Exec {
+        /// 目标 worktree 名（如 wt-1）。
+        #[arg(long)]
+        name: String,
+        /// 网络模式：host（默认，通外网）| loopback（断外网 + 独立 127.0.0.1）| none。
+        #[arg(long, value_parser = parse_network_mode)]
+        net: Option<NetworkMode>,
+        /// `--net loopback` 的语义短别名（断外网 + 独立 127.0.0.1 回环）。
+        #[arg(long)]
+        offline: bool,
+        /// 沙箱内工作目录（相对仓库根，默认仓库根）。
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// 显式注入沙箱环境变量（KEY=VAL，可重复指定）。
+        #[arg(long = "env", value_parser = parse_env_kv)]
+        envs: Vec<(String, String)>,
+        /// 额外只读挂载的宿主机绝对路径（可重复指定）。
+        #[arg(long = "ro-bind")]
+        ro_binds: Vec<PathBuf>,
+        /// 超时强杀时限（秒；超时由内核原子收割整棵 PID Namespace 进程树）。
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// 退出后不归并 Quarantine 新增对象与绑定分支引用。
+        #[arg(long)]
+        no_promote_git: bool,
+        /// 继承宿主 stdin（默认定向至 /dev/null）。
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// 在沙箱内执行的命令与参数（放在 `--` 之后）。
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// 一键事务型投机执行：建临时 CoW worktree → 同路径沙箱试跑 → 按成败保留或零残留回滚。
+    Try {
+        /// 基线 commit / ref（默认 HEAD）。
+        #[arg(long, default_value = "HEAD")]
+        base: String,
+        /// 目标分支名（配合 --create-branch 仅在命令退出码为 0 时保留分支与对象）。
+        #[arg(long)]
+        branch: Option<String>,
+        /// 与 --branch 配合新建分支；命令失败或超时自动删除分支与对象。
+        #[arg(long)]
+        create_branch: bool,
+        /// 试跑结束后保留临时 worktree 目录（默认不保留、自动清理）。
+        #[arg(long)]
+        keep: bool,
+        /// 网络模式：host（默认）| loopback | none。
+        #[arg(long, value_parser = parse_network_mode)]
+        net: Option<NetworkMode>,
+        /// `--net loopback` 的语义短别名。
+        #[arg(long)]
+        offline: bool,
+        /// 沙箱内工作目录（相对仓库根）。
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// 显式注入沙箱环境变量（KEY=VAL，可重复指定）。
+        #[arg(long = "env", value_parser = parse_env_kv)]
+        envs: Vec<(String, String)>,
+        /// 额外只读挂载的宿主机绝对路径（可重复指定）。
+        #[arg(long = "ro-bind")]
+        ro_binds: Vec<PathBuf>,
+        /// 超时强杀时限（秒）。
+        #[arg(long)]
+        timeout_secs: Option<u64>,
+        /// 继承宿主 stdin。
+        #[arg(short = 'i', long)]
+        interactive: bool,
+        /// 在沙箱内试跑的命令与参数（放在 `--` 之后）。
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// 内部单线程沙箱引导入口（仅由父进程通过 current_exe 调用，不对外暴露）。
+    #[command(name = "__sandbox-entry", hide = true)]
+    SandboxEntry {
+        /// 只读探针模式。
+        #[arg(long)]
+        probe: bool,
+        /// 接收 SandboxSpec JSON 的匿名管道文件描述符。
+        #[arg(long)]
+        spec_fd: Option<i32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -209,6 +296,60 @@ fn dispatch(cli: &Cli) -> Result<()> {
             all,
         } => cmd_gc(cli, *dry_run, *max_age_days, *all),
         Cmd::Mount { base, .. } => cmd_mount(cli, base.as_deref()),
+        Cmd::SandboxDetect => cmd_sandbox_detect(cli),
+        Cmd::Exec {
+            name,
+            net,
+            offline,
+            cwd,
+            envs,
+            ro_binds,
+            timeout_secs,
+            no_promote_git,
+            interactive,
+            command,
+        } => cmd_exec(
+            cli,
+            name,
+            *net,
+            *offline,
+            cwd.as_deref(),
+            envs,
+            ro_binds,
+            *timeout_secs,
+            *no_promote_git,
+            *interactive,
+            command,
+        ),
+        Cmd::Try {
+            base,
+            branch,
+            create_branch,
+            keep,
+            net,
+            offline,
+            cwd,
+            envs,
+            ro_binds,
+            timeout_secs,
+            interactive,
+            command,
+        } => cmd_try(
+            cli,
+            base,
+            branch.as_deref(),
+            *create_branch,
+            *keep,
+            *net,
+            *offline,
+            cwd.as_deref(),
+            envs,
+            ro_binds,
+            *timeout_secs,
+            *interactive,
+            command,
+        ),
+        Cmd::SandboxEntry { probe, spec_fd } => sandbox::ns_init::run_entry(*probe, *spec_fd),
     }
 }
 
@@ -572,6 +713,7 @@ fn cmd_gc(cli: &Cli, dry_run: bool, max_age_days: u64, all: bool) -> Result<()> 
                 "dead_worktrees": paths(&plan.dead_worktrees),
                 "stale_templates": paths(&plan.stale_templates),
                 "stale_tmp_dirs": paths(&plan.stale_tmp_dirs),
+                "stale_sandbox_dirs": paths(&plan.stale_sandbox_dirs),
             },
             "report": serde_json::to_value(&report)
                 .map_err(|err| WtfsError::Other(format!("序列化 GcReport 失败: {err}")))?,
@@ -579,10 +721,11 @@ fn cmd_gc(cli: &Cli, dry_run: bool, max_age_days: u64, all: bool) -> Result<()> 
         println!("{value}");
     } else {
         println!(
-            "gc dry_run={dry_run} dead_worktrees={} stale_templates={} stale_tmp_dirs={} kept_templates={}",
+            "gc dry_run={dry_run} dead_worktrees={} stale_templates={} stale_tmp_dirs={} stale_sandbox_dirs={} kept_templates={}",
             plan.dead_worktrees.len(),
             plan.stale_templates.len(),
             plan.stale_tmp_dirs.len(),
+            plan.stale_sandbox_dirs.len(),
             report.kept_templates
         );
         for error in &report.errors {
@@ -661,6 +804,173 @@ fn cmd_unmount(cli: &Cli) -> Result<()> {
         println!("unmounted (mode=cow, idempotent no-op)");
     }
     Ok(())
+}
+
+fn parse_network_mode(raw: &str) -> std::result::Result<NetworkMode, String> {
+    NetworkMode::parse(raw).map_err(|err| err.to_string())
+}
+
+fn parse_env_kv(raw: &str) -> std::result::Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(format!("--env 格式必须为 KEY=VAL，实际: {raw:?}"));
+    };
+    if k.is_empty() {
+        return Err("--env 的 KEY 不能为空".into());
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+/// `--repo` 可省略的仓库解析（缺省取 cwd，非 Git 仓库直接报错）。
+fn require_repo_or_cwd(repo: Option<&Path>) -> Result<git::RepoLayout> {
+    match repo {
+        Some(path) => require_repo(Some(path)),
+        None => {
+            let cwd = std::env::current_dir()
+                .map_err(|err| WtfsError::Other(format!("current dir unavailable: {err}")))?;
+            git::main_repo_root(&cwd)
+        }
+    }
+}
+
+/// `wtfs sandbox-detect`：退出码恒 0（与 `wtfs detect` 语义同构）。
+fn cmd_sandbox_detect(cli: &Cli) -> Result<()> {
+    let report = sandbox::sandbox_detect();
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|err| WtfsError::Other(format!("序列化 SandboxDetectReport 失败: {err}")))?
+        );
+    } else {
+        println!("supported: {}", report.supported);
+        if let Some(reason) = &report.reason {
+            println!("reason: {reason}");
+        }
+        println!(
+            "capabilities: user_ns={} mount_ns={} pid_ns={} net_ns={} pivot_root={} abstract_unix_scope={}",
+            report.user_ns,
+            report.mount_ns,
+            report.pid_ns,
+            report.net_ns,
+            report.pivot_root,
+            report.abstract_unix_scope
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_exec(
+    cli: &Cli,
+    name: &str,
+    net: Option<NetworkMode>,
+    offline: bool,
+    cwd: Option<&Path>,
+    envs: &[(String, String)],
+    ro_binds: &[PathBuf],
+    timeout_secs: Option<u64>,
+    no_promote_git: bool,
+    interactive: bool,
+    command: &[String],
+) -> Result<()> {
+    let layout = require_repo_or_cwd(cli.repo.as_deref())?;
+    let store_root = resolve_validated_store_root(&layout, cli.store_root.as_deref())?;
+    let net_mode = NetworkMode::resolve(net, offline)?;
+    let opts = SandboxExecOptions {
+        repo_root: &layout.main_root,
+        git_common_dir: &layout.git_common_dir,
+        store_root: &store_root,
+        name,
+        net_mode,
+        rel_cwd: cwd,
+        extra_ro_binds: ro_binds.to_vec(),
+        extra_env: envs.to_vec(),
+        command: command.to_vec(),
+        timeout: timeout_secs.map(Duration::from_secs),
+        promote: if no_promote_git {
+            PromotePolicy::Never
+        } else {
+            PromotePolicy::Always
+        },
+        capture_output: cli.json,
+        inherit_stdin: interactive,
+    };
+    let result = sandbox::sandbox_exec(&opts)?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .map_err(|err| WtfsError::Other(format!("序列化 SandboxExecResult 失败: {err}")))?
+        );
+    }
+    if result.timed_out {
+        return Err(WtfsError::ExitCode(124));
+    }
+    match result.exit_code {
+        Some(0) => Ok(()),
+        Some(code) => Err(WtfsError::ExitCode(code)),
+        None => Err(WtfsError::ExitCode(
+            result.signal.map(|s| 128 + s).unwrap_or(1),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_try(
+    cli: &Cli,
+    base: &str,
+    branch: Option<&str>,
+    create_branch: bool,
+    keep: bool,
+    net: Option<NetworkMode>,
+    offline: bool,
+    cwd: Option<&Path>,
+    envs: &[(String, String)],
+    ro_binds: &[PathBuf],
+    timeout_secs: Option<u64>,
+    interactive: bool,
+    command: &[String],
+) -> Result<()> {
+    let layout = require_repo_or_cwd(cli.repo.as_deref())?;
+    let store_root = resolve_validated_store_root(&layout, cli.store_root.as_deref())?;
+    let net_mode = NetworkMode::resolve(net, offline)?;
+    let opts = SandboxTryOptions {
+        repo_root: &layout.main_root,
+        git_common_dir: &layout.git_common_dir,
+        store_root: &store_root,
+        base,
+        branch,
+        create_branch,
+        keep,
+        net_mode,
+        rel_cwd: cwd,
+        extra_ro_binds: ro_binds.to_vec(),
+        extra_env: envs.to_vec(),
+        command: command.to_vec(),
+        timeout: timeout_secs.map(Duration::from_secs),
+        capture_output: cli.json,
+        inherit_stdin: interactive,
+    };
+    let result = sandbox::sandbox_try(&opts)?;
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&result)
+                .map_err(|err| WtfsError::Other(format!("序列化 SandboxTryResult 失败: {err}")))?
+        );
+    } else if let Some(stat) = &result.diff_stat {
+        eprintln!("wtfs try ({}) diff:\n{stat}", result.name);
+    }
+    if result.exec.timed_out {
+        return Err(WtfsError::ExitCode(124));
+    }
+    match result.exec.exit_code {
+        Some(0) => Ok(()),
+        Some(code) => Err(WtfsError::ExitCode(code)),
+        None => Err(WtfsError::ExitCode(
+            result.exec.signal.map(|s| 128 + s).unwrap_or(1),
+        )),
+    }
 }
 
 #[cfg(test)]

@@ -375,11 +375,12 @@ pub fn worktree_status(
     })
 }
 
-/// 注册判定（对齐 Windows `master` `is_registered_git_worktree` 与规格 §3.5）：
-/// `<wt>/.git` 必须是指针文件，且 `git rev-parse --git-dir` 解析出的 gitdir
-/// 真实存在，canonicalize 后严格位于 `<git_common_dir>/worktrees/` 之下。
+/// 注册判定（对齐 Windows `master` `is_registered_git_worktree` 与规格 §3.5，
+/// 并引入主力档沙箱零信任加固）：在调用任何 `git -C <wt>` 之前，先在纯 Rust 中完成
+/// `<wt>/.git` 常规文件与双向 `gitdir` 指针校验（杜绝工作区 `.git` 调包触发宿主机
+/// `git` RCE），再做 `git rev-parse --git-dir` 二次确认。
 fn is_registered_cow_worktree(wt_path: &Path, git_common_dir: &Path) -> bool {
-    if !wt_path.join(".git").is_file() {
+    if crate::sandbox::quarantine::verify_worktree_dot_git(wt_path, git_common_dir).is_err() {
         return false;
     }
     let Ok(raw) = git::git_output(

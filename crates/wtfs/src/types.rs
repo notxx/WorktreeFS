@@ -31,6 +31,9 @@ pub const LOCKS_DIR: &str = "locks";
 /// store 根下的 FICLONE 实测探针目录名。
 pub const PROBE_DIR: &str = "probe";
 
+/// store 根下的沙箱隔离区目录名（`sandbox/<name>/`）。
+pub const SANDBOX_DIR: &str = "sandbox";
+
 /// 模板池内记录最近一次成功构建 commit 的文本文件名。
 pub const LATEST_FILE: &str = "latest";
 
@@ -143,6 +146,8 @@ pub struct GcPlan {
     pub stale_templates: Vec<PathBuf>,
     /// `templates/.tmp-*` 构建残留。
     pub stale_tmp_dirs: Vec<PathBuf>,
+    /// `sandbox/<name>` 未在活跃执行中的遗留隔离目录。
+    pub stale_sandbox_dirs: Vec<PathBuf>,
 }
 
 impl GcPlan {
@@ -151,6 +156,7 @@ impl GcPlan {
         self.dead_worktrees.is_empty()
             && self.stale_templates.is_empty()
             && self.stale_tmp_dirs.is_empty()
+            && self.stale_sandbox_dirs.is_empty()
     }
 }
 
@@ -161,6 +167,7 @@ pub struct GcReport {
     pub removed_worktrees: u64,
     pub removed_templates: u64,
     pub removed_tmp_dirs: u64,
+    pub removed_sandbox_dirs: u64,
     pub kept_templates: u64,
     pub errors: Vec<String>,
 }

@@ -44,6 +44,22 @@ pub enum WtfsError {
     #[error("invalid template manifest: {0}")]
     InvalidManifest(String),
 
+    /// 当前宿主环境不支持主力档沙箱（User/Mount/PID Namespace）。
+    #[error("sandbox not supported: {0}")]
+    SandboxUnsupported(String),
+
+    /// 沙箱启动或执行阶段出错。
+    #[error("sandbox error: {0}")]
+    SandboxFailed(String),
+
+    /// 沙箱执行超出时限被强杀。
+    #[error("sandbox command timed out after {timeout_secs}s")]
+    SandboxTimeout { timeout_secs: u64 },
+
+    /// 透传子命令的退出码（不向 stderr 打印额外 `wtfs:` 错误前缀）。
+    #[error("process exited with status {0}")]
+    ExitCode(i32),
+
     /// 其余带上下文的错误。
     #[error("{0}")]
     Other(String),

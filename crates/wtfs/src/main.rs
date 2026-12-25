@@ -4,8 +4,12 @@
 //! mount / unmount）与 JSON 输出契约的实现见 [`wtfs::cli`]。
 
 fn main() {
-    if let Err(err) = wtfs::cli::run() {
-        eprintln!("wtfs: {err}");
-        std::process::exit(1);
+    match wtfs::cli::run() {
+        Ok(()) => {}
+        Err(wtfs::error::WtfsError::ExitCode(code)) => std::process::exit(code),
+        Err(err) => {
+            eprintln!("wtfs: {err}");
+            std::process::exit(1);
+        }
     }
 }

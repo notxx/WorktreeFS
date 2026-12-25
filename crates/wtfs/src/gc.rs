@@ -24,7 +24,9 @@ use std::time::{Duration, SystemTime};
 use crate::error::{Result, WtfsError};
 use crate::fs_ops::FileLock;
 use crate::git;
-use crate::types::{GcPlan, GcReport, LATEST_FILE, LOCKS_DIR, READY_FILE, TEMPLATES_DIR};
+use crate::types::{
+    GcPlan, GcReport, LATEST_FILE, LOCKS_DIR, READY_FILE, SANDBOX_DIR, TEMPLATES_DIR,
+};
 
 /// GC 上下文：仓库与 store 布局路径 + 模板超期阈值。
 #[derive(Clone, Copy, Debug)]
@@ -118,6 +120,20 @@ pub fn plan(ctx: &GcContext<'_>) -> Result<GcPlan> {
     stale_tmp_dirs.sort();
     gc_plan.stale_templates = stale_templates;
     gc_plan.stale_tmp_dirs = stale_tmp_dirs;
+
+    // 5) sandbox/ 扫描：清理未持有 `locks/exec-<name>.lock` 的崩溃遗留隔离目录。
+    let mut stale_sandbox_dirs = Vec::new();
+    if let Some(read) = optional_read_dir(&ctx.store_root.join(SANDBOX_DIR))? {
+        for entry in read {
+            let entry = entry.map_err(WtfsError::Io)?;
+            let name = entry.file_name();
+            if !sandbox_dir_is_running(ctx.store_root, &name) {
+                stale_sandbox_dirs.push(entry.path());
+            }
+        }
+    }
+    stale_sandbox_dirs.sort();
+    gc_plan.stale_sandbox_dirs = stale_sandbox_dirs;
     Ok(gc_plan)
 }
 
@@ -173,6 +189,14 @@ pub fn run_gc(ctx: &GcContext<'_>, dry_run: bool) -> Result<(GcPlan, GcReport)> 
             Err(err) => report
                 .errors
                 .push(format!("删除构建残留 {} 失败: {err}", path.display())),
+        }
+    }
+    for path in &gc_plan.stale_sandbox_dirs {
+        match remove_path(path) {
+            Ok(()) => report.removed_sandbox_dirs += 1,
+            Err(err) => report
+                .errors
+                .push(format!("删除沙箱残留 {} 失败: {err}", path.display())),
         }
     }
     report.kept_templates = total_templates.saturating_sub(report.removed_templates);
@@ -252,6 +276,22 @@ fn tmp_dir_is_building(store_root: &Path, name: &OsStr) -> bool {
     match FileLock::try_acquire_exclusive(&lock_path) {
         // 我们抢到了锁 → 无人构建（guard 随即释放）；探测失败（如锁路径异常）
         // 保守视为正在构建，绝不误删。
+        Ok(Some(_guard)) => false,
+        Ok(None) => true,
+        Err(_) => true,
+    }
+}
+
+/// `sandbox/<name>` 是否正在被 `wtfs exec` 使用：试锁 `locks/exec-<name>.lock`，
+/// 锁被占用或探测失败一律保守保留。
+fn sandbox_dir_is_running(store_root: &Path, name: &OsStr) -> bool {
+    let Some(name_str) = name.to_str() else {
+        return true;
+    };
+    let lock_path = store_root
+        .join(LOCKS_DIR)
+        .join(format!("exec-{name_str}.lock"));
+    match FileLock::try_acquire_exclusive(&lock_path) {
         Ok(Some(_guard)) => false,
         Ok(None) => true,
         Err(_) => true,
